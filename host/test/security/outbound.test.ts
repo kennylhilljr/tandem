@@ -102,6 +102,11 @@ describe("TDM-SEC-002 host scanner", () => {
     `interface WebSocket {} new WebSocket(url);`,
     `function fetch() {} globalThis.fetch(url);`,
     `const self = globalThis; self.fetch(url);`,
+    `function load(window = globalThis) { return window.fetch(url); }`,
+    `function load(target = window) { return target.fetch(url); }`,
+    `const load = (self: any = global) => new self.WebSocket(url);`,
+    `function load({ target = globalThis } = {}) { target.fetch(url); }`,
+    `function load({ fetch: send } = globalThis) { send(url); }`,
   ])("catches %s", (sample) => {
     expect(scanHost("chat/a.ts", sample)).toHaveLength(1);
   });
@@ -114,6 +119,8 @@ describe("TDM-SEC-002 host scanner", () => {
     `function f(fetch: number) { return { fetch }; }`,
     `import { fetch } from "./rows.js"; fetch(1);`,
     `class A { b() { const self = this; return self.fetch(); } }`,
+    `function load(window = fakeWindow) { return window.fetch(url); }`,
+    `function load(window: Fake) { return window.fetch(url); } load(fake);`,
   ])("accepts the local name in %s", (sample) => {
     expect(scanHost("chat/a.ts", sample)).toEqual([]);
   });
@@ -169,6 +176,8 @@ describe("TDM-SEC-002 UI scanner", () => {
     `await import("@tauri-apps/plugin-http");`,
     `const view = <button onClick={() => fetch(url)}>Send</button>;`,
     `const { result = fetch("/data") } = window;`,
+    `function load(window = globalThis) { return window.fetch("/data"); } load();`,
+    `function load(target = window) { return target.fetch("/data"); }`,
   ])("catches %s", (sample) => {
     expect(scanUi("a.tsx", sample)).toHaveLength(1);
   });
@@ -178,6 +187,7 @@ describe("TDM-SEC-002 UI scanner", () => {
     `const view = <p title="fetch">fetch WebSocket</p>;`,
     `const Lazy = () => import("./Chat");`,
     `function load(fetch: () => void) { fetch(); }`,
+    `function load(window = fakeWindow) { window.fetch("/data"); }`,
   ])("accepts %s", (sample) => {
     expect(scanUi("a.tsx", sample)).toEqual([]);
   });
@@ -226,8 +236,30 @@ describe("TDM-SEC-002 shell dependency scanner", () => {
     `[target.'cfg(target_os = "macos")'.dependencies]\nisahc = "1"`,
     `dependencies.surf = "2"`,
     `[dependencies]\nserde = { package = "reqwest", version = "0.12" }`,
+    `dependencies = { tinyget = "1" }\n[package]\nname = "shell"\nversion = "0.1.0"`,
+    `build-dependencies = { tinyget = "1" }`,
+    `target.'cfg(unix)'.dependencies = { tinyget = "1" }`,
+    `[target]\n'cfg(unix)' = { dependencies = { tinyget = "1" } }`,
+    `dependencies = { serde = { package = "tinyget", version = "1" } }`,
+    `[dependencies.serde]\nversion = "1"\npackage = 'tinyget'`,
+    `[workspace.dependencies]\nserde = { package = "tinyget" }\n[dependencies]\nserde.workspace = true`,
+    `[[bin]]\nname = "a"\n[dependencies] # shell\ntinyget = "1"`,
   ])("catches %j", (manifest) => {
     expect(scanCargo(manifest)).toHaveLength(1);
+  });
+
+  it.each([
+    `[dev-dependencies]\ntempfile = "3"`,
+    `dev-dependencies = { tempfile = "3" }`,
+    `[target.'cfg(unix)'.dev-dependencies]\ntempfile = "3"`,
+    `[dev-dependencies.web]\npackage = "reqwest"`,
+    `[package.metadata]\nnote = """\n[dependencies]\ntinyget = "1"\n"""`,
+  ])("accepts %j", (manifest) => {
+    expect(scanCargo(manifest)).toEqual([]);
+  });
+
+  it("fails on a manifest it cannot read", () => {
+    expect(() => scanCargo(`dependencies = {`)).toThrow("Cannot read TOML");
   });
 
   it("accepts the allowed crates", () => {

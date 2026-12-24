@@ -222,7 +222,10 @@ function scanScript(path: string, text: string, rules: Rules): string[] {
 
     const local = localDeclaration(checker, node);
     if (!local) return GLOBAL_OBJECTS.has(node.text);
-    if (seen.has(local) || !ts.isVariableDeclaration(local) || !local.initializer) return false;
+    // A variable, parameter, or destructured name may take the global object as its value or default.
+    const holdsValue =
+      ts.isVariableDeclaration(local) || ts.isParameter(local) || ts.isBindingElement(local);
+    if (seen.has(local) || !holdsValue || !local.initializer) return false;
     return ts.isIdentifier(local.name) && isGlobalObject(local.initializer, seen.add(local));
   }
 
@@ -257,7 +260,9 @@ function scanScript(path: string, text: string, rules: Rules): string[] {
       if (ts.isIdentifier(node.name) && isCreateRequire(node.initializer)) {
         loaders.add(node.name.text);
       }
-      // const { fetch: send } = globalThis
+    }
+    if ((ts.isVariableDeclaration(node) || ts.isParameter(node) || ts.isBindingElement(node)) && node.initializer) {
+      // const { fetch: send } = globalThis, or the same pattern as a parameter default
       if (ts.isObjectBindingPattern(node.name) && isGlobalObject(node.initializer)) {
         for (const element of node.name.elements) {
           const key = element.propertyName ?? element.name;
@@ -359,26 +364,139 @@ export function scanRust(path: string, text: string): string[] {
   return [...found];
 }
 
-/** Scans the text of Cargo.toml: a crate the code cannot depend on is a crate it cannot use. */
-export function scanCargo(text: string): string[] {
-  const names = new Set<string>();
-  let table: string[] = [];
-  const split = (key: string) => key.match(/'[^']*'|"[^"]*"|[^.\s'"]+/g) ?? [];
-  for (const line of text.split("\n").map((raw) => raw.trim())) {
-    // A quoted target such as 'cfg(target_os = "macos")' puts "=" inside a header.
-    const header = /^\[+(.+?)\]+\s*(#.*)?$/.exec(line);
-    if (header) table = split(header[1] ?? "");
-    const key = header ? undefined : /^([\w.'"-][^=]*?)\s*=/.exec(line)?.[1];
-    const full = key ? [...table, ...split(key)] : table;
-    const at = full.findIndex((part) => part.endsWith("dependencies"));
-    const name = at < 0 ? undefined : full[at + 1];
-    if (name) names.add(name.replace(/["']/g, ""));
-    // A renamed dependency, such as web = { package = "reqwest" }.
-    if (!line.startsWith("#")) {
-      for (const match of line.matchAll(/\bpackage\s*=\s*["']([^"']+)["']/g)) names.add(match[1] ?? "");
+interface TomlTable {
+  [key: string]: unknown;
+}
+
+function isTable(value: unknown): value is TomlTable {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Reads the structure of a TOML file: tables, keys, strings, arrays, and inline tables. Numbers,
+ * booleans, and dates stay as their source text. Throws on anything else, so the scan fails closed.
+ */
+function parseToml(text: string): TomlTable {
+  let at = 0;
+
+  function match(pattern: RegExp): RegExpExecArray | null {
+    pattern.lastIndex = at;
+    const found = pattern.exec(text);
+    if (found) at = pattern.lastIndex;
+    return found;
+  }
+  const skipBlank = () => match(/(?:\s|#[^\n]*)*/y);
+  const eat = (token: string) => {
+    skipBlank();
+    if (!text.startsWith(token, at)) return false;
+    at += token.length;
+    return true;
+  };
+  const expect = (token: string) => {
+    if (!eat(token)) throw new Error(`Cannot read TOML: expected ${token} at offset ${at}`);
+  };
+
+  function string(): string | undefined {
+    skipBlank();
+    const found = match(/"""([\s\S]*?)"""|'''([\s\S]*?)'''|"((?:\\.|[^"\\\n])*)"|'([^'\n]*)'/y);
+    if (!found) return undefined;
+    const [, longBasic, longLiteral, basic, literal] = found;
+    // Escapes are only unwrapped. An escaped crate name is then not on the list, so it is refused.
+    return (longBasic ?? basic)?.replace(/\\(.)/g, "$1") ?? longLiteral ?? literal;
+  }
+
+  function key(): string[] {
+    const parts: string[] = [];
+    do {
+      const part = string() ?? match(/[\w-]+/y)?.[0];
+      if (part === undefined) throw new Error(`Cannot read TOML: expected a key at offset ${at}`);
+      parts.push(part);
+    } while (eat("."));
+    return parts;
+  }
+
+  /** The table at a dotted path, made if missing. An array of tables gives its latest entry. */
+  function open(table: TomlTable, path: string[]): TomlTable {
+    return path.reduce((parent, part) => {
+      const child = (parent[part] ??= Object.create(null) as TomlTable);
+      const latest: unknown = Array.isArray(child) ? child.at(-1) : child;
+      if (!isTable(latest)) throw new Error(`Cannot read TOML: ${part} is not a table`);
+      return latest;
+    }, table);
+  }
+
+  function pair(table: TomlTable): void {
+    const path = key();
+    const last = path.pop() ?? "";
+    expect("=");
+    open(table, path)[last] = value();
+  }
+
+  function value(): unknown {
+    const quoted = string();
+    if (quoted !== undefined) return quoted;
+    if (eat("[")) {
+      const items: unknown[] = [];
+      while (!eat("]")) {
+        items.push(value());
+        eat(",");
+      }
+      return items;
+    }
+    if (eat("{")) {
+      const table = Object.create(null) as TomlTable;
+      while (!eat("}")) {
+        pair(table);
+        eat(",");
+      }
+      return table;
+    }
+    const bare = match(/[^,[\]{}\n#]+/y)?.[0].trim();
+    if (!bare) throw new Error(`Cannot read TOML: expected a value at offset ${at}`);
+    return bare;
+  }
+
+  const root = Object.create(null) as TomlTable;
+  let table = root;
+  for (skipBlank(); at < text.length; skipBlank()) {
+    if (eat("[[")) {
+      const path = key();
+      const last = path.pop() ?? "";
+      const parent = open(root, path);
+      const entries = (parent[last] ??= []) as TomlTable[];
+      table = Object.create(null) as TomlTable;
+      entries.push(table);
+      expect("]]");
+    } else if (eat("[")) {
+      table = open(root, key());
+      expect("]");
+    } else {
+      pair(table);
     }
   }
-  // A renamed dependency is judged by both its local name and its real one.
+  return root;
+}
+
+// Cargo also reads the older underscore spelling. Dev dependencies are left out: only tests use them.
+const DEPENDENCY_TABLES = ["dependencies", "build-dependencies", "build_dependencies"];
+
+/** Scans the text of Cargo.toml: a crate the code cannot depend on is a crate it cannot use. */
+export function scanCargo(text: string): string[] {
+  const manifest = parseToml(text);
+  const targets = isTable(manifest.target) ? Object.values(manifest.target) : [];
+  // A workspace table can rename a crate that a member then takes with `workspace = true`.
+  const scopes = [manifest, manifest.workspace, ...targets].filter(isTable);
+
+  const names = new Set<string>();
+  for (const scope of scopes) {
+    for (const table of DEPENDENCY_TABLES.map((name) => scope[name]).filter(isTable)) {
+      for (const [name, spec] of Object.entries(table)) {
+        names.add(name);
+        // A renamed dependency, such as web = { package = "reqwest" }, is judged by both names.
+        if (isTable(spec) && typeof spec.package === "string") names.add(spec.package);
+      }
+    }
+  }
   return [...names]
     .filter((name) => !SHELL_CRATES.includes(name))
     .map((name) => `Cargo.toml crate not on the allowed list: ${name}`);
