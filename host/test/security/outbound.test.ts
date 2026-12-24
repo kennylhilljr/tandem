@@ -1,0 +1,212 @@
+// TDM-SEC-002: the only outbound connections are from the two adapters to their providers.
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+import { scanCsp, scanFolder, scanHost, scanRust, scanUi, sourceFiles } from "./scan.js";
+
+const repo = fileURLToPath(new URL("../../../", import.meta.url));
+const SCRIPT = /\.[cm]?[jt]sx?$/;
+const RUST = /\.rs$/;
+
+describe("TDM-SEC-002 the repository", () => {
+  it.each([
+    ["host/src", SCRIPT, scanHost],
+    ["ui/src", SCRIPT, scanUi],
+    ["src-tauri/src", RUST, scanRust],
+  ])("opens no connection from %s", (folder, extensions, scan) => {
+    const root = join(repo, folder);
+
+    expect(sourceFiles(root, extensions)).not.toEqual([]);
+    expect(scanFolder(root, extensions, scan)).toEqual([]);
+  });
+
+  it("allows no remote origin in the content security policy", () => {
+    expect(scanCsp(readFileSync(join(repo, "src-tauri/tauri.conf.json"), "utf8"))).toEqual([]);
+  });
+});
+
+describe("TDM-SEC-002 host scanner", () => {
+  const modules = ["net", "tls", "http", "https", "http2", "dgram", "dns", "undici", "ws", "axios"];
+
+  it.each(modules.flatMap((name) => [name, `node:${name}`]))("catches every import of %s", (name) => {
+    for (const sample of [
+      `import x from "${name}";`,
+      `import { a } from "${name}";`,
+      `import type { A } from "${name}";`,
+      `import "${name}";`,
+      `export * from "${name}";`,
+      `const x = await import("${name}");`,
+      `const x = require("${name}");`,
+      `import x = require("${name}");`,
+    ]) {
+      expect(scanHost("chat/a.ts", sample), sample).toHaveLength(1);
+    }
+  });
+
+  it.each([
+    `import { lookup } from "node:dns/promises";`,
+    `const x = module.require("net");`,
+    `const x = process.getBuiltinModule("node:net");`,
+    `const load = createRequire(import.meta.url); load("net");`,
+    `createRequire(import.meta.url)("net");`,
+    `await import(\`node:net\`);`,
+    `await import(name);`,
+    `require("node:" + name);`,
+    `await fetch(url);`,
+    `const send = fetch;`,
+    `const tools = { fetch };`,
+    `globalThis.fetch(url);`,
+    `(globalThis as any).fetch(url);`,
+    `globalThis["fetch"](url);`,
+    `const { fetch: send } = globalThis;`,
+    `new WebSocket(url);`,
+    `new globalThis.WebSocket(url);`,
+    `class Stream extends EventSource {}`,
+    `new EventSource(url);`,
+    `import { query } from "@anthropic-ai/claude-agent-sdk";`,
+    `import Anthropic from "@anthropic-ai/sdk";`,
+    `import OpenAI from "openai";`,
+    `await import("@openai/codex-sdk");`,
+    `import { spawn } from "node:child_process";`,
+    `const x = require("child_process");`,
+  ])("catches %s", (sample) => {
+    expect(scanHost("chat/a.ts", sample)).toHaveLength(1);
+  });
+
+  it.each([
+    `import { readFile } from "node:fs/promises"; import { a } from "./http.js";`,
+    `const x = await import("./net.js");`,
+    `// fetch(url); import "net";\nconst note = "require('net') and new WebSocket(url)";`,
+    `store.fetch(id); const api = { fetch: 1 };`,
+    `class Cache { fetch() { return 1; } }`,
+    `interface A { fetch: typeof fetch; socket: WebSocket }`,
+    `function use(send: typeof fetch): WebSocket | undefined { return undefined; }`,
+  ])("accepts %s", (sample) => {
+    expect(scanHost("chat/a.ts", sample)).toEqual([]);
+  });
+
+  it.each(["adapters/claude/a.ts", "adapters/codex/deep/a.ts"])("allows everything in %s", (path) => {
+    const sample = `import "node:https"; import "@anthropic-ai/claude-agent-sdk";
+      import "node:child_process"; fetch(url);`;
+
+    expect(scanHost(path, sample)).toEqual([]);
+  });
+
+  it.each(["adapters/contract.ts", "adapters/claude.ts", "adapters/codex-extra/a.ts"])(
+    "does not treat %s as an adapter folder",
+    (path) => {
+      expect(scanHost(path, `fetch(url);`)).toHaveLength(1);
+    },
+  );
+
+  it("allows child_process, and nothing else, in worktrees", () => {
+    expect(scanHost("worktrees/git.ts", `import { execFile } from "node:child_process";`)).toEqual([]);
+    expect(scanHost("worktrees/git.ts", `import "node:net"; fetch(url);`)).toHaveLength(2);
+  });
+
+  it("names the file and line", () => {
+    expect(scanHost("chat/a.ts", `\n\nimport "node:net";`)).toEqual([
+      `chat/a.ts:3 network module "node:net"`,
+    ]);
+  });
+});
+
+describe("TDM-SEC-002 UI scanner", () => {
+  it.each([
+    `fetch("/x");`,
+    `window.fetch(url);`,
+    `new XMLHttpRequest();`,
+    `new WebSocket(url);`,
+    `new window.EventSource(url);`,
+    `navigator.sendBeacon(url, data);`,
+    `window.navigator["sendBeacon"](url);`,
+    `import axios from "axios";`,
+    `await import("@tauri-apps/plugin-http");`,
+    `const view = <button onClick={() => fetch(url)}>Send</button>;`,
+  ])("catches %s", (sample) => {
+    expect(scanUi("a.tsx", sample)).toHaveLength(1);
+  });
+
+  it.each([
+    `import { invoke } from "@tauri-apps/api/core"; await invoke("send");`,
+    `const view = <p title="fetch">fetch WebSocket</p>;`,
+    `const Lazy = () => import("./Chat");`,
+  ])("accepts %s", (sample) => {
+    expect(scanUi("a.tsx", sample)).toEqual([]);
+  });
+});
+
+describe("TDM-SEC-002 shell scanner", () => {
+  it.each([
+    `use std::net::TcpStream;`,
+    `use std::{fs, net::TcpStream};`,
+    `use std::{io::{self, Read}, net};`,
+    `fn f() { std::net::TcpStream::connect(a); }`,
+    `fn f() { ::std :: net::UdpSocket::bind(a); }`,
+    `use tokio::net::TcpListener;`,
+    `use tokio::{net::TcpStream, time};`,
+    `use reqwest::Client;`,
+    `use reqwest;`,
+    `extern crate ureq;`,
+    `fn f() { hyper::Client::new(); }`,
+    `.plugin(tauri_plugin_http::init())`,
+    `let quote = '"'; use std::net::TcpStream; let other = "x";`,
+  ])("catches %s", (sample) => {
+    expect(scanRust("a.rs", sample)).toHaveLength(1);
+  });
+
+  it.each([
+    `use std::{fs, path::PathBuf};`,
+    `// use std::net::TcpStream;`,
+    `/* outer /* use reqwest; */ std::net */`,
+    `let a = "std::net"; let b = r#"use "reqwest";"#;`,
+    `fn f<'a>(x: &'a str) -> &'a str { x }`,
+  ])("accepts %s", (sample) => {
+    expect(scanRust("a.rs", sample)).toEqual([]);
+  });
+});
+
+describe("TDM-SEC-002 content security policy scanner", () => {
+  const config = (security: object) => JSON.stringify({ app: { security } });
+  const local = "default-src 'self'; connect-src ipc:; form-action 'none'";
+
+  it.each([
+    { csp: `${local}; img-src https://example.com` },
+    { csp: `${local}; script-src https:` },
+    { csp: `${local}; font-src *` },
+    { csp: `${local}; style-src example.com` },
+    { csp: `${local}; frame-src wss://example.com` },
+    { csp: "default-src 'self'" },
+    { csp: "form-action 'none'" },
+    { csp: null },
+    {},
+    { csp: local, devCsp: `${local}; connect-src ws://example.com` },
+    { csp: { "default-src": "'self'", "form-action": "'none'", "img-src": ["https://example.com"] } },
+  ])("catches %j", (security) => {
+    expect(scanCsp(config(security))).toHaveLength(1);
+  });
+
+  it.each([{ csp: local }, { csp: { "default-src": "'self'", "form-action": ["'none'"] } }])(
+    "accepts %j",
+    (security) => {
+      expect(scanCsp(config(security))).toEqual([]);
+    },
+  );
+});
+
+describe("TDM-SEC-002 folder scan", () => {
+  it("reads nested source files and leaves out test files", () => {
+    const root = mkdtempSync(join(tmpdir(), "tandem-scan-"));
+    try {
+      mkdirSync(join(root, "chat"));
+      writeFileSync(join(root, "chat/a.ts"), `fetch(url);`);
+      writeFileSync(join(root, "chat/a.test.ts"), `fetch(url);`);
+
+      expect(scanFolder(root, SCRIPT, scanHost)).toEqual(["chat/a.ts:1 use of fetch"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
