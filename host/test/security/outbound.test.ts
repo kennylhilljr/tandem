@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { scanCsp, scanFolder, scanHost, scanRust, scanUi, sourceFiles } from "./scan.js";
+import { scanCargo, scanCsp, scanFolder, scanHost, scanRust, scanUi, sourceFiles } from "./scan.js";
 
 const repo = fileURLToPath(new URL("../../../", import.meta.url));
 const SCRIPT = /\.[cm]?[jt]sx?$/;
@@ -20,6 +20,10 @@ describe("TDM-SEC-002 the repository", () => {
 
     expect(sourceFiles(root, extensions)).not.toEqual([]);
     expect(scanFolder(root, extensions, scan)).toEqual([]);
+  });
+
+  it("depends on no shell crate outside the allowed list", () => {
+    expect(scanCargo(readFileSync(join(repo, "src-tauri/Cargo.toml"), "utf8"))).toEqual([]);
   });
 
   it("allows no remote origin in the content security policy", () => {
@@ -75,6 +79,45 @@ describe("TDM-SEC-002 host scanner", () => {
     expect(scanHost("chat/a.ts", sample)).toHaveLength(1);
   });
 
+  const sdks = ["@google/genai", "@aws-sdk/client-bedrock-runtime", "@mistralai/mistralai", "cohere-ai"];
+
+  it.each(sdks)("catches every import of the vendor SDK %s", (name) => {
+    for (const sample of [
+      `import { a } from "${name}";`,
+      `const x = await import("${name}");`,
+      `const x = require("${name}");`,
+    ]) {
+      expect(scanHost("chat/a.ts", sample), sample).toHaveLength(1);
+    }
+  });
+
+  it.each([
+    `const { client = require("node:https") } = globalThis;`,
+    `const { result = fetch(url) } = globalThis;`,
+    `const { a: { b } = await import("node:net") } = globalThis;`,
+    `const { [fetch(url)]: a } = globalThis;`,
+    `{ const fetch = 1; } fetch(url);`,
+    `function f(fetch: number) {} fetch(url);`,
+    `declare const fetch: (url: string) => void; fetch(url);`,
+    `interface WebSocket {} new WebSocket(url);`,
+    `function fetch() {} globalThis.fetch(url);`,
+    `const self = globalThis; self.fetch(url);`,
+  ])("catches %s", (sample) => {
+    expect(scanHost("chat/a.ts", sample)).toHaveLength(1);
+  });
+
+  it.each([
+    `function fetch(id: number) { return id; } const row = fetch(1);`,
+    `function use(fetch: (id: number) => number) { return fetch(1); }`,
+    `const WebSocket = makeFake(); new WebSocket();`,
+    `class EventSource {} const source = new EventSource();`,
+    `function f(fetch: number) { return { fetch }; }`,
+    `import { fetch } from "./rows.js"; fetch(1);`,
+    `class A { b() { const self = this; return self.fetch(); } }`,
+  ])("accepts the local name in %s", (sample) => {
+    expect(scanHost("chat/a.ts", sample)).toEqual([]);
+  });
+
   it.each([
     `import { readFile } from "node:fs/promises"; import { a } from "./http.js";`,
     `const x = await import("./net.js");`,
@@ -125,6 +168,7 @@ describe("TDM-SEC-002 UI scanner", () => {
     `import axios from "axios";`,
     `await import("@tauri-apps/plugin-http");`,
     `const view = <button onClick={() => fetch(url)}>Send</button>;`,
+    `const { result = fetch("/data") } = window;`,
   ])("catches %s", (sample) => {
     expect(scanUi("a.tsx", sample)).toHaveLength(1);
   });
@@ -133,6 +177,7 @@ describe("TDM-SEC-002 UI scanner", () => {
     `import { invoke } from "@tauri-apps/api/core"; await invoke("send");`,
     `const view = <p title="fetch">fetch WebSocket</p>;`,
     `const Lazy = () => import("./Chat");`,
+    `function load(fetch: () => void) { fetch(); }`,
   ])("accepts %s", (sample) => {
     expect(scanUi("a.tsx", sample)).toEqual([]);
   });
@@ -152,6 +197,10 @@ describe("TDM-SEC-002 shell scanner", () => {
     `extern crate ureq;`,
     `fn f() { hyper::Client::new(); }`,
     `.plugin(tauri_plugin_http::init())`,
+    `use ehttp::Request;`,
+    `fn send() { ehttp::fetch(request, |_| {}); }`,
+    `use nyquest::blocking::Request;`,
+    `fn f() { octocrab::instance(); }`,
     `let quote = '"'; use std::net::TcpStream; let other = "x";`,
   ])("catches %s", (sample) => {
     expect(scanRust("a.rs", sample)).toHaveLength(1);
@@ -165,6 +214,26 @@ describe("TDM-SEC-002 shell scanner", () => {
     `fn f<'a>(x: &'a str) -> &'a str { x }`,
   ])("accepts %s", (sample) => {
     expect(scanRust("a.rs", sample)).toEqual([]);
+  });
+});
+
+describe("TDM-SEC-002 shell dependency scanner", () => {
+  it.each([
+    `[dependencies]\nehttp = "0.5"`,
+    `[dependencies]\nunheard_of_client.workspace = true`,
+    `[build-dependencies]\nureq = { version = "2" }`,
+    `[dependencies.reqwest]\nversion = "0.12"`,
+    `[target.'cfg(target_os = "macos")'.dependencies]\nisahc = "1"`,
+    `dependencies.surf = "2"`,
+    `[dependencies]\nserde = { package = "reqwest", version = "0.12" }`,
+  ])("catches %j", (manifest) => {
+    expect(scanCargo(manifest)).toHaveLength(1);
+  });
+
+  it("accepts the allowed crates", () => {
+    const manifest = `[package]\nname = "tandem"\n[dependencies]\nserde = { version = "1", features = [\n  "derive",\n] }\n# ehttp = "1"\n[dependencies.tauri]\nversion = "2"`;
+
+    expect(scanCargo(manifest)).toEqual([]);
   });
 });
 
@@ -202,7 +271,10 @@ describe("TDM-SEC-002 folder scan", () => {
     try {
       mkdirSync(join(root, "chat"));
       writeFileSync(join(root, "chat/a.ts"), `fetch(url);`);
-      writeFileSync(join(root, "chat/a.test.ts"), `fetch(url);`);
+      mkdirSync(join(root, "chat/__tests__/deep"), { recursive: true });
+      for (const name of ["a.test.ts", "a.spec.ts", "a.spec.tsx", "__tests__/b.ts", "__tests__/deep/c.ts"]) {
+        writeFileSync(join(root, "chat", name), `fetch(url);`);
+      }
 
       expect(scanFolder(root, SCRIPT, scanHost)).toEqual(["chat/a.ts:1 use of fetch"]);
     } finally {

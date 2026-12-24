@@ -2,6 +2,7 @@
 // It reads source text and never runs it. It catches the ordinary ways of opening a connection,
 // not code written to hide one.
 import { readdirSync, readFileSync } from "node:fs";
+import { isBuiltin } from "node:module";
 import { join, relative, sep } from "node:path";
 import ts from "typescript";
 
@@ -21,7 +22,11 @@ const NETWORK_MODULES = [
   "axios",
 ];
 const UI_PLUGINS = ["@tauri-apps/plugin-http", "@tauri-apps/plugin-websocket", "@tauri-apps/plugin-upload"];
-const VENDOR_SDK = /^(@anthropic-ai\/|@openai\/|openai(\/|$))/;
+// Packages host code outside the adapters may import. A list of vendor SDKs could never be complete,
+// so every package is refused until it is added here. Never add a vendor SDK or a network client.
+const HOST_PACKAGES: string[] = [];
+// The crates the shell may depend on, for the same reason. Never add one that can open a connection.
+const SHELL_CRATES = ["serde", "serde_json", "tauri", "tauri-build", "security-framework"];
 
 const HOST_GLOBALS = new Set(["fetch", "WebSocket", "EventSource"]);
 const UI_GLOBALS = new Set([...HOST_GLOBALS, "XMLHttpRequest", "sendBeacon"]);
@@ -45,6 +50,20 @@ const HTTP_CRATES = [
   "tauri_plugin_http",
   "tauri_plugin_websocket",
   "tauri_plugin_upload",
+  "ehttp",
+  "nyquest",
+  "cyper",
+  "xitca_client",
+  "chttp",
+  "hreq",
+  "http_client",
+  "reqwest_middleware",
+  "reqwest_eventsource",
+  "rquest",
+  "wreq",
+  "reqwless",
+  "gloo_net",
+  "octocrab",
 ];
 
 interface Rules {
@@ -70,9 +89,10 @@ export function scanHost(path: string, text: string): string[] {
     literalImportsOnly: true,
     module: (specifier) => {
       if (NETWORK_MODULES.includes(baseName(specifier))) return "network module";
-      if (VENDOR_SDK.test(specifier)) return "vendor SDK";
       if (baseName(specifier) === "child_process" && !mayRunProcesses) return "process module";
-      return undefined;
+      if (/^[./]/.test(specifier) || isBuiltin(specifier)) return undefined;
+      const parts = specifier.split("/").slice(0, specifier.startsWith("@") ? 2 : 1);
+      return HOST_PACKAGES.includes(parts.join("/")) ? undefined : "package not on the allowed list";
     },
   });
 }
@@ -100,12 +120,6 @@ function unwrap(node: ts.Expression): ts.Expression {
     node = node.expression;
   }
   return node;
-}
-
-function isGlobalObject(expression: ts.Expression): boolean {
-  const node = unwrap(expression);
-  if (ts.isIdentifier(node)) return GLOBAL_OBJECTS.has(node.text);
-  return ts.isPropertyAccessExpression(node) && GLOBAL_OBJECTS.has(node.name.text) && isGlobalObject(node.expression);
 }
 
 /** Types vanish at run time. A class `extends` clause looks like a type but is a value. */
@@ -138,8 +152,45 @@ function isCreateRequire(node: ts.Expression): boolean {
   return ts.isPropertyAccessExpression(callee) && callee.name.text === "createRequire";
 }
 
+/** Parses one file with a type checker that sees only that file, to resolve local names. */
+function parse(path: string, text: string): { source: ts.SourceFile; checker: ts.TypeChecker } {
+  const fileName = `/${path}`;
+  const source = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true);
+  const host: ts.CompilerHost = {
+    getSourceFile: (name) => (name === fileName ? source : undefined),
+    getDefaultLibFileName: () => "lib.d.ts",
+    writeFile: () => {},
+    getCurrentDirectory: () => "/",
+    getCanonicalFileName: (name) => name,
+    useCaseSensitiveFileNames: () => true,
+    getNewLine: () => "\n",
+    fileExists: (name) => name === fileName,
+    readFile: () => undefined,
+  };
+  const options = { noLib: true, noResolve: true, allowJs: true };
+  return { source, checker: ts.createProgram([fileName], options, host).getTypeChecker() };
+}
+
+/** `declare const fetch` describes the global. It does not make a local one. */
+function isAmbient(node: ts.Node): boolean {
+  if (ts.isSourceFile(node)) return false;
+  const declared =
+    ts.canHaveModifiers(node) &&
+    ts.getModifiers(node)?.some((modifier) => modifier.kind === ts.SyntaxKind.DeclareKeyword);
+  return declared || isAmbient(node.parent);
+}
+
+/** The declaration in this file that an identifier reads, or undefined for a global. */
+function localDeclaration(checker: ts.TypeChecker, node: ts.Identifier): ts.Declaration | undefined {
+  const symbol = ts.isShorthandPropertyAssignment(node.parent)
+    ? checker.getShorthandAssignmentValueSymbol(node.parent)
+    : checker.getSymbolAtLocation(node);
+  if (!symbol || !(symbol.flags & (ts.SymbolFlags.Value | ts.SymbolFlags.Alias))) return undefined;
+  return symbol.declarations?.find((declaration) => !isAmbient(declaration));
+}
+
 function scanScript(path: string, text: string, rules: Rules): string[] {
-  const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
+  const { source, checker } = parse(path, text);
   const found: string[] = [];
   const loaders = new Set(["require"]);
 
@@ -159,6 +210,20 @@ function scanScript(path: string, text: string, rules: Rules): string[] {
 
   function checkGlobal(node: ts.Node, name: string): void {
     if (rules.globals.has(name)) report(node, `use of ${name}`);
+  }
+
+  /** Whether an expression is the global object, directly or through a local alias of it. */
+  function isGlobalObject(expression: ts.Expression, seen = new Set<ts.Node>()): boolean {
+    const node = unwrap(expression);
+    if (ts.isPropertyAccessExpression(node)) {
+      return GLOBAL_OBJECTS.has(node.name.text) && isGlobalObject(node.expression, seen);
+    }
+    if (!ts.isIdentifier(node)) return false;
+
+    const local = localDeclaration(checker, node);
+    if (!local) return GLOBAL_OBJECTS.has(node.text);
+    if (seen.has(local) || !ts.isVariableDeclaration(local) || !local.initializer) return false;
+    return ts.isIdentifier(local.name) && isGlobalObject(local.initializer, seen.add(local));
   }
 
   function isLoader(callee: ts.Expression): boolean {
@@ -198,7 +263,7 @@ function scanScript(path: string, text: string, rules: Rules): string[] {
           const key = element.propertyName ?? element.name;
           if (ts.isIdentifier(key) || ts.isStringLiteralLike(key)) checkGlobal(element, key.text);
         }
-        return;
+        // Keep going: default values and computed keys in the pattern are code that runs.
       }
     }
 
@@ -214,7 +279,7 @@ function scanScript(path: string, text: string, rules: Rules): string[] {
       if (ts.isStringLiteralLike(key) && (key.text === "sendBeacon" || isGlobalObject(node.expression))) {
         checkGlobal(node, key.text);
       }
-    } else if (ts.isIdentifier(node) && isReference(node)) {
+    } else if (ts.isIdentifier(node) && isReference(node) && !localDeclaration(checker, node)) {
       checkGlobal(node, node.text);
     }
 
@@ -294,6 +359,31 @@ export function scanRust(path: string, text: string): string[] {
   return [...found];
 }
 
+/** Scans the text of Cargo.toml: a crate the code cannot depend on is a crate it cannot use. */
+export function scanCargo(text: string): string[] {
+  const names = new Set<string>();
+  let table: string[] = [];
+  const split = (key: string) => key.match(/'[^']*'|"[^"]*"|[^.\s'"]+/g) ?? [];
+  for (const line of text.split("\n").map((raw) => raw.trim())) {
+    // A quoted target such as 'cfg(target_os = "macos")' puts "=" inside a header.
+    const header = /^\[+(.+?)\]+\s*(#.*)?$/.exec(line);
+    if (header) table = split(header[1] ?? "");
+    const key = header ? undefined : /^([\w.'"-][^=]*?)\s*=/.exec(line)?.[1];
+    const full = key ? [...table, ...split(key)] : table;
+    const at = full.findIndex((part) => part.endsWith("dependencies"));
+    const name = at < 0 ? undefined : full[at + 1];
+    if (name) names.add(name.replace(/["']/g, ""));
+    // A renamed dependency, such as web = { package = "reqwest" }.
+    if (!line.startsWith("#")) {
+      for (const match of line.matchAll(/\bpackage\s*=\s*["']([^"']+)["']/g)) names.add(match[1] ?? "");
+    }
+  }
+  // A renamed dependency is judged by both its local name and its real one.
+  return [...names]
+    .filter((name) => !SHELL_CRATES.includes(name))
+    .map((name) => `Cargo.toml crate not on the allowed list: ${name}`);
+}
+
 /** Sources that stay inside the app. Any host name, scheme, or wildcard beyond these is remote. */
 function isLocalSource(source: string): boolean {
   if (source === "'strict-dynamic'") return false;
@@ -338,11 +428,15 @@ export function scanCsp(text: string): string[] {
   return [...scanPolicy("csp", csp), ...(devCsp == null ? [] : scanPolicy("devCsp", devCsp))];
 }
 
+const TEST_FILE = /\.(test|spec)\.\w+$/;
+const TEST_FOLDER = /(^|\/)__(tests|mocks)__\//;
+
 /** Lists the source files under a folder, as paths relative to it. Test files are left out. */
 export function sourceFiles(root: string, extensions: RegExp): string[] {
   return readdirSync(root, { recursive: true, withFileTypes: true })
-    .filter((entry) => entry.isFile() && extensions.test(entry.name) && !/\.test\.\w+$/.test(entry.name))
-    .map((entry) => relative(root, join(entry.parentPath, entry.name)).split(sep).join("/"));
+    .filter((entry) => entry.isFile() && extensions.test(entry.name) && !TEST_FILE.test(entry.name))
+    .map((entry) => relative(root, join(entry.parentPath, entry.name)).split(sep).join("/"))
+    .filter((path) => !TEST_FOLDER.test(path));
 }
 
 export function scanFolder(
