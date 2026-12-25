@@ -26,6 +26,19 @@ export type StoreOptions = {
   now?: () => number;
 };
 
+// Thrown when the work given to `transaction` is asynchronous.
+export class AsyncWorkError extends Error {
+  // Resolves when the refused work ends: to its redacted error text, or to undefined if it did not
+  // fail. It never rejects, so a caller may ignore it.
+  readonly failure: Promise<string | undefined>;
+
+  constructor(failure: Promise<string | undefined>) {
+    super("transaction work must be synchronous");
+    this.name = "AsyncWorkError";
+    this.failure = failure;
+  }
+}
+
 // One call to `transaction`. `refused` is set when its work turned out to be asynchronous.
 type Scope = { refused: boolean; parent: Scope | undefined };
 
@@ -68,7 +81,7 @@ export class Store {
   // Runs `work` as one unit: an error rolls back all of its writes. It may be nested. The work must
   // be synchronous, because a transaction cannot stay open across an await.
   transaction<T>(work: () => T extends PromiseLike<unknown> ? never : T): T {
-    if (types.isAsyncFunction(work)) throw new Error("transaction work must be synchronous");
+    if (types.isAsyncFunction(work)) throw new AsyncWorkError(Promise.resolve(undefined));
     this.#checkScope();
     const scope: Scope = { refused: false, parent: this.#scope.getStore() };
     const depth = this.#depth;
@@ -80,7 +93,7 @@ export class Store {
       if (isThenable(result)) {
         // Rolling back does not stop the work, so its later writes must fail too.
         scope.refused = true;
-        throw new Error("transaction work must be synchronous");
+        throw new AsyncWorkError(this.#failureOf(result));
       }
       this.#db.exec(depth === 0 ? "COMMIT" : `RELEASE ${savepoint}`);
       return result;
@@ -322,6 +335,17 @@ export class Store {
       throw new Error("the id contains text that must be redacted");
     }
     return chosen;
+  }
+
+  // Handles the rejection here, because the caller may hold no reference to the promise and an
+  // unhandled one ends the process.
+  #failureOf(work: unknown): Promise<string | undefined> {
+    return Promise.resolve(work)
+      .then(
+        () => undefined,
+        (error: unknown) => this.#redact(String(error)),
+      )
+      .catch(() => "unknown error");
   }
 
   #checkScope(): void {

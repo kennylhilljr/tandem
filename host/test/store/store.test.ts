@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { Store, type StoreOptions } from "../../src/store/store.js";
+import { AsyncWorkError, Store, type StoreOptions } from "../../src/store/store.js";
 import { EVENT_TYPES, type Chat, type Segment } from "../../src/store/types.js";
 
 const KEY = 'sk-test-"marker"\\123';
@@ -270,6 +270,41 @@ describe("transaction", () => {
       expect(say(store, seeded, "unrelated").seq).toBe(1);
     },
   );
+
+  it("handles the failure of refused work when the caller keeps no promise", async () => {
+    const store = openStore({ redact });
+    const seeded = seed(store);
+    const unhandled: unknown[] = [];
+    const listen = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", listen);
+    const refuse = (work: () => unknown): AsyncWorkError => {
+      try {
+        store.transaction(work);
+      } catch (error) {
+        if (error instanceof AsyncWorkError) return error;
+        throw error;
+      }
+      throw new Error("the work was not refused");
+    };
+
+    try {
+      const write = refuse(() => Promise.resolve().then(() => say(store, seeded, "late")));
+      const leak = refuse(() => Promise.reject(new Error(`bad ${KEY}`)));
+      const odd = refuse(() => Promise.reject(Object.create(null)));
+      const fine = refuse(() => Promise.resolve(1));
+      // Unhandled rejections are reported before this resolves.
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(unhandled).toEqual([]);
+      expect(await write.failure).toMatch(/refused/);
+      expect(await leak.failure).toBe("Error: bad [redacted]");
+      expect(await odd.failure).toBe("unknown error");
+      expect(await fine.failure).toBeUndefined();
+      expect(store.listEvents(seeded.chat.id)).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", listen);
+    }
+  });
 });
 
 describe("the file", () => {
