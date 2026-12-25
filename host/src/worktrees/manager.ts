@@ -1,7 +1,7 @@
 // One git worktree and branch per chat, kept outside the repository (PRD-05).
 import { lstat, mkdir, realpath, rm, rmdir, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import { GitError, runGit } from "./git.js";
+import { configuredFilters, GitError, runGit } from "./git.js";
 
 export interface Worktree {
   path: string;
@@ -24,6 +24,9 @@ export interface GitState {
 
 const maxLines = 200;
 const maxBytes = 20_000;
+// Looking for edits inside submodules would run git there, with filters this code has not turned
+// off. A submodule on another commit is still reported.
+const ignoreDirty = "--ignore-submodules=dirty";
 const cutNote = "[output cut: too long to show in full]";
 
 export class WorktreeManager {
@@ -65,14 +68,20 @@ export class WorktreeManager {
       const branchRef = `refs/heads/${branch}`;
       const baseRef = `refs/tandem/base/${chatId}`;
 
+      await refuseSymbolic(repo, [branchRef, baseRef]);
+
       if (await exists(path)) {
+        const worktree = await worktreeAt(repo, path);
         const baseCommit = await commitAt(repo, baseRef);
         if (
           baseCommit === null ||
           (await commitAt(repo, branchRef)) === null ||
-          (await worktreeAt(repo, path)) === undefined
+          worktree === undefined
         ) {
           throw new Error(`${path} already exists and is not this chat's worktree`);
+        }
+        if (worktree.branch !== branchRef) {
+          throw new Error(`${path} is not on branch ${branch}, switch it back to continue`);
         }
         return { path, branch, baseCommit };
       }
@@ -89,24 +98,26 @@ export class WorktreeManager {
         if (firstMade !== undefined) undo.push(() => removeEmpty(parent, firstMade));
 
         // The empty old value makes git refuse if the branch appeared in the meantime.
-        await runGit(repo, ["update-ref", branchRef, baseCommit, ""]);
-        undo.push(() => runGit(repo, ["update-ref", "-d", branchRef, baseCommit]));
+        await setRef(repo, branchRef, baseCommit, null);
+        undo.push(() => deleteRef(repo, branchRef, baseCommit));
 
         const oldBase = await commitAt(repo, baseRef);
-        await runGit(repo, ["update-ref", baseRef, baseCommit]);
+        await setRef(repo, baseRef, baseCommit, oldBase);
         undo.push(() =>
-          runGit(
-            repo,
-            oldBase === null
-              ? ["update-ref", "-d", baseRef]
-              : ["update-ref", baseRef, oldBase],
-          ),
+          oldBase === null
+            ? deleteRef(repo, baseRef, baseCommit)
+            : setRef(repo, baseRef, oldBase, baseCommit),
         );
 
         await mkdir(path);
         undo.push(() => rm(path, { recursive: true, force: true }));
 
-        await runGit(repo, ["worktree", "add", "--quiet", path, branch]);
+        // Files are written in a later step, once the filters they ask for are known.
+        await runGit(repo, ["worktree", "add", "--quiet", "--no-checkout", path, branch]);
+        undo.push(() => runGit(repo, ["worktree", "remove", "--force", path], { checkout: path }));
+        await runGit(path, ["read-tree", "HEAD"]);
+        await refuseFilters(path);
+        await runGit(path, ["read-tree", "--reset", "-u", "--no-recurse-submodules", "HEAD"]);
       } catch (error) {
         for (const step of undo.reverse()) {
           // A failed cleanup step must not hide why creation failed.
@@ -126,10 +137,12 @@ export class WorktreeManager {
     const branch = await optionalLine(path, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
 
     const status = limit(
-      await runGit(path, ["status", "--short", "--untracked-files=all"], { maxBytes }),
+      await runGit(path, ["status", "--short", "--untracked-files=all", ignoreDirty], {
+        maxBytes,
+      }),
       "\n",
     );
-    const diff = ["diff", "--no-ext-diff", "--no-textconv"];
+    const diff = ["diff", "--no-ext-diff", "--no-textconv", ignoreDirty];
     const stats = limit(
       await runGit(path, [...diff, "--stat=200", baseCommit, "--"], { maxBytes }),
       "\n",
@@ -167,34 +180,47 @@ export class WorktreeManager {
       const branchRef = `refs/heads/${branch}`;
       const archiveRef = `refs/tandem/archive/${chatId}`;
 
+      const baseRef = `refs/tandem/base/${chatId}`;
+      await refuseSymbolic(repo, [branchRef, archiveRef, baseRef]);
+
       if ((await worktreeAt(repo, path))?.branch !== branchRef) {
         throw new Error(`${path} is not the worktree of ${branch}`);
       }
+      const users = (await worktrees(repo)).filter((worktree) => worktree.branch === branchRef);
+      if (users.length > 1) {
+        throw new Error(`${branch} is also checked out in another worktree`);
+      }
+      // Git itself refuses below to remove a worktree that has submodules.
       const changes = await runGit(
         path,
-        ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"],
+        ["status", "--porcelain", "--untracked-files=all", ignoreDirty],
         { maxBytes },
       );
       if (changes.stdout !== "") {
         throw new Error(`${path} has uncommitted or untracked files`);
       }
+      await refuseHiddenEdits(path);
 
       const head = await line(repo, ["rev-parse", "--verify", `${branchRef}^{commit}`]);
+      const base = await commitAt(repo, baseRef);
       const archived = await commitAt(repo, archiveRef);
       if (archived !== null && archived !== head) {
         throw new Error(`${archiveRef} already holds another commit`);
       }
-      if (archived === null) await runGit(repo, ["update-ref", archiveRef, head, ""]);
+      if (archived === null) await setRef(repo, archiveRef, head, null);
       try {
         // Without --force git checks for changes again before it removes anything.
-        await runGit(repo, ["worktree", "remove", path]);
+        await runGit(repo, ["worktree", "remove", path], { checkout: path });
       } catch (error) {
-        if (archived === null) await runGit(repo, ["update-ref", "-d", archiveRef, head]);
+        if (archived === null) await deleteRef(repo, archiveRef, head);
         throw error;
       }
-      // Fails, and keeps the branch, if it moved after it was archived.
-      await runGit(repo, ["update-ref", "-d", branchRef, head]);
-      await runGit(repo, ["update-ref", "-d", `refs/tandem/base/${chatId}`]);
+      if ((await commitAt(repo, branchRef)) !== head) {
+        throw new Error(`${branch} moved while it was being archived, so it was kept`);
+      }
+      // Unlike update-ref, this refuses if a checkout started using the branch in the meantime.
+      await runGit(repo, ["branch", "--quiet", "-D", branch]);
+      if (base !== null) await deleteRef(repo, baseRef, base);
     });
   }
 
@@ -232,6 +258,59 @@ async function optionalLine(cwd: string, args: string[]): Promise<string | null>
 
 function commitAt(cwd: string, ref: string): Promise<string | null> {
   return optionalLine(cwd, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
+}
+
+// Ref changes never follow a symbolic ref, and fail if the ref is not at the expected commit.
+// An expected value of null means the ref must not exist yet.
+async function setRef(repo: string, ref: string, commit: string, expected: string | null) {
+  await runGit(repo, ["update-ref", "--no-deref", ref, commit, expected ?? ""]);
+}
+
+async function deleteRef(repo: string, ref: string, expected: string) {
+  await runGit(repo, ["update-ref", "--no-deref", "-d", ref, expected]);
+}
+
+// Tandem never makes its own refs symbolic. One that is could point at the user's branch.
+async function refuseSymbolic(repo: string, refs: string[]): Promise<void> {
+  for (const ref of refs) {
+    if ((await optionalLine(repo, ["symbolic-ref", "--quiet", ref])) !== null) {
+      throw new Error(`${ref} is a symbolic ref`);
+    }
+  }
+}
+
+// Filters never run here, so files that need one would be checked out with the wrong content.
+// Git LFS is the exception: its unfiltered files are valid pointers.
+async function refuseFilters(path: string): Promise<void> {
+  const filters = new Set(await configuredFilters(path));
+  filters.delete("lfs");
+  if (filters.size === 0) return;
+  const { stdout: files } = await runGit(path, ["ls-files", "-z"]);
+  const { stdout } = await runGit(path, ["check-attr", "--cached", "--stdin", "-z", "filter"], {
+    input: files,
+  });
+  // Triples of path, attribute name and value.
+  const fields = stdout.split("\0");
+  for (let i = 0; i + 2 < fields.length; i += 3) {
+    const name = fields[i + 2] ?? "";
+    if (filters.has(name)) {
+      throw new Error(`${fields[i]} needs the content filter "${name}", which Tandem does not run`);
+    }
+  }
+}
+
+// Files marked assume-unchanged or skip-worktree can hold edits that git status does not show.
+async function refuseHiddenEdits(path: string): Promise<void> {
+  const { stdout } = await runGit(path, ["ls-files", "-v", "-z"]);
+  for (const entry of stdout.split("\0")) {
+    const tag = entry.slice(0, 1);
+    const file = entry.slice(2);
+    // Lower case means assume-unchanged. S means skip-worktree, normal in a sparse checkout as
+    // long as the file is absent.
+    if (/[a-z]/.test(tag) || (tag === "S" && (await exists(join(path, file))))) {
+      throw new Error(`${file} is marked so that git status hides its edits`);
+    }
+  }
 }
 
 // Every checkout of the repository, including the main one.

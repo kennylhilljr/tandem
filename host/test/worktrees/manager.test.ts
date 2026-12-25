@@ -41,6 +41,17 @@ function refs(): string {
   return git(repo, "for-each-ref", "--format=%(refname) %(objectname)");
 }
 
+// Makes "a file.txt" use a filter whose programs leave a marker file when they run.
+function useFilter(name: string): string {
+  const marker = join(base, "filter-ran");
+  commitFile(repo, ".gitattributes", `*.txt filter=${name}\n`);
+  for (const kind of ["clean", "smudge", "process"]) {
+    git(repo, "config", `filter.${name}.${kind}`, `touch '${marker}' && cat`);
+  }
+  git(repo, "config", `filter.${name}.required`, "true");
+  return marker;
+}
+
 beforeEach(() => {
   vi.stubEnv("GIT_CONFIG_GLOBAL", devNull);
   vi.stubEnv("GIT_CONFIG_NOSYSTEM", "1");
@@ -183,17 +194,91 @@ describe("create", () => {
   });
 
   it("cleans up what it made when the checkout fails", async () => {
-    commitFile(repo, ".gitattributes", "*.txt filter=broken\n");
-    git(repo, "config", "filter.broken.smudge", "false");
-    git(repo, "config", "filter.broken.required", "true");
+    // Without its content a tracked file cannot be checked out.
+    const blob = git(repo, "rev-parse", "HEAD:a file.txt");
+    rmSync(join(repo, ".git", "objects", blob.slice(0, 2), blob.slice(2)), { force: true });
     const before = refs();
 
-    await expect(create()).rejects.toThrow("git worktree failed");
+    await expect(create()).rejects.toThrow("failed");
 
     expect(refs()).toBe(before);
     expect(existsSync(root)).toBe(false);
     expect(git(repo, "worktree", "list")).not.toContain("chat-1");
   });
+
+  it("refuses a repo that needs an outside filter, without running it", async () => {
+    const marker = useFilter("download");
+    const before = refs();
+
+    await expect(create()).rejects.toThrow("filter");
+
+    expect(existsSync(marker)).toBe(false);
+    expect(refs()).toBe(before);
+    expect(existsSync(root)).toBe(false);
+    expect(git(repo, "worktree", "list")).not.toContain("chat-1");
+  });
+
+  it("sees a filter that is only configured for chat branches", async () => {
+    const marker = useFilter("download");
+    git(repo, "config", "--remove-section", "filter.download");
+    const extra = join(base, "extra.config");
+    writeFileSync(extra, `[filter "download"]\n\tsmudge = touch '${marker}' && cat\n`);
+    git(repo, "config", "includeIf.onbranch:tandem/**.path", extra);
+
+    await expect(create()).rejects.toThrow("filter");
+
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it("allows a configured filter that no file uses", async () => {
+    git(repo, "config", "filter.unused.smudge", "false");
+
+    await expect(create()).resolves.toMatchObject({ branch: "tandem/chat-1" });
+  });
+
+  it("leaves large file pointers in place without running their filter", async () => {
+    const marker = useFilter("lfs");
+
+    const worktree = await create();
+    const state = await manager.gitState(worktree.path, worktree.baseCommit);
+
+    expect(readFileSync(join(worktree.path, "a file.txt"), "utf8")).toBe("one\n");
+    expect(state.status).toBe("");
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it.each(["another branch", "a detached HEAD"])("refuses to reuse %s", async (kind) => {
+    const worktree = await create();
+    writeFileSync(join(worktree.path, "draft.txt"), "keep\n");
+    const target = kind === "another branch" ? ["-c", "unrelated"] : ["--detach"];
+    git(worktree.path, "switch", "--quiet", ...target);
+    const head = readFileSync(join(git(worktree.path, "rev-parse", "--absolute-git-dir"), "HEAD"));
+
+    await expect(create()).rejects.toThrow("not on branch tandem/chat-1");
+
+    expect(
+      readFileSync(join(git(worktree.path, "rev-parse", "--absolute-git-dir"), "HEAD")),
+    ).toEqual(head);
+    expect(readFileSync(join(worktree.path, "draft.txt"), "utf8")).toBe("keep\n");
+  });
+
+  it.each(["refs/tandem/base/chat-1", "refs/heads/tandem/chat-1"])(
+    "refuses a symbolic %s and leaves main alone",
+    async (ref) => {
+      // The request comes from a linked checkout that is one commit ahead of main.
+      const main = git(repo, "rev-parse", "main");
+      const linked = join(base, "linked");
+      git(repo, "worktree", "add", "--quiet", "-b", "ahead", linked);
+      commitFile(linked, "ahead.txt", "x\n");
+      git(repo, "symbolic-ref", ref, "refs/heads/main");
+
+      await expect(manager.create({ ...ids, repoPath: linked })).rejects.toThrow("symbolic");
+
+      expect(git(repo, "rev-parse", "main")).toBe(main);
+      expect(git(repo, "symbolic-ref", ref)).toBe("refs/heads/main");
+      expect(existsSync(root)).toBe(false);
+    },
+  );
 
   it("does not run repository hooks", async () => {
     const marker = join(base, "hook-ran");
@@ -214,6 +299,18 @@ describe("create", () => {
 });
 
 describe("gitState", () => {
+  it("does not run filters set up after the worktree was made", async () => {
+    const worktree = await create();
+    const marker = useFilter("download");
+    writeFileSync(join(worktree.path, ".gitattributes"), "*.txt filter=download\n");
+    writeFileSync(join(worktree.path, "a file.txt"), "two\n");
+
+    const state = await manager.gitState(worktree.path, worktree.baseCommit);
+
+    expect(state.status).toContain('M "a file.txt"');
+    expect(existsSync(marker)).toBe(false);
+  });
+
   it("reports committed, uncommitted and untracked changes against the base", async () => {
     const worktree = await create();
     const head = commitFile(worktree.path, "committed.txt", "c\n");
@@ -305,6 +402,46 @@ describe("archive", () => {
 
     expect(git(repo, "rev-parse", "refs/tandem/archive/chat-1")).toBe(head);
     expect(existsSync(second.path)).toBe(true);
+  });
+
+  it("refuses while the branch is also checked out elsewhere", async () => {
+    const worktree = await create();
+    git(repo, "switch", "--quiet", "--ignore-other-worktrees", "tandem/chat-1");
+    const before = refs();
+
+    await expect(manager.archive({ ...worktree, repoPath: repo })).rejects.toThrow(
+      "also checked out",
+    );
+
+    expect(refs()).toBe(before);
+    expect(existsSync(worktree.path)).toBe(true);
+    expect(git(repo, "rev-parse", "HEAD")).toBe(worktree.baseCommit);
+  });
+
+  it.each(["refs/tandem/base/chat-1", "refs/tandem/archive/chat-1"])(
+    "refuses a symbolic %s and leaves main alone",
+    async (ref) => {
+      const worktree = await create();
+      git(repo, "symbolic-ref", ref, "refs/heads/main");
+      const before = refs();
+
+      await expect(manager.archive({ ...worktree, repoPath: repo })).rejects.toThrow("symbolic");
+
+      expect(refs()).toBe(before);
+      expect(existsSync(worktree.path)).toBe(true);
+    },
+  );
+
+  it.each(["--assume-unchanged", "--skip-worktree"])("refuses edits hidden by %s", async (flag) => {
+    const worktree = await create();
+    git(worktree.path, "update-index", flag, "a file.txt");
+    writeFileSync(join(worktree.path, "a file.txt"), "hidden work\n");
+    const before = refs();
+
+    await expect(manager.archive({ ...worktree, repoPath: repo })).rejects.toThrow("hides its edits");
+
+    expect(readFileSync(join(worktree.path, "a file.txt"), "utf8")).toBe("hidden work\n");
+    expect(refs()).toBe(before);
   });
 
   it("refuses a path that is not the branch's worktree", async () => {
