@@ -41,6 +41,8 @@ export type ClientRequests = {
     params: { threadId: string; items: HistoryItem[] };
     result: Record<string, never>;
   };
+  // Folders to read skills from besides the usual ones, for as long as the server runs.
+  "skills/extraRoots/set": { params: { extraRoots: string[] }; result: Record<string, never> };
   "turn/start": {
     params: {
       threadId: string;
