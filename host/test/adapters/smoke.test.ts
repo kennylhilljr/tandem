@@ -1,4 +1,5 @@
 // The smoke runner against fake adapters. No provider is contacted and no vendor binary is started.
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { codexVersion } from "../../src/adapters/codex/version.js";
 import type { Provider } from "../../src/adapters/contract.js";
@@ -113,6 +114,41 @@ describe("smoke runner", () => {
     expect(row(output, "codex", "prompt and resume")).toContain(" ok ");
   });
 
+  it.each(["resume", "close"] as const)("gives up on a %s that hangs", async (stalled) => {
+    const { run, made } = setup({
+      turnTimeoutMs: 20,
+      createAdapter: (provider, adapterSetup) => {
+        const adapter = new FakeAdapter(provider, adapterSetup);
+        adapter.script(says(FACT));
+        if (provider === "claude") adapter[stalled] = () => new Promise<void>(() => {});
+        made.push({ adapter, setup: adapterSetup });
+        return adapter;
+      },
+    });
+
+    const { code, output } = await run();
+
+    expect(code).toBe(1);
+    expect(row(output, "claude", "prompt and resume")).toMatch(`${stalled}: no result after`);
+    expect(row(output, "codex", "prompt and resume")).toContain(" ok ");
+  });
+
+  it("keeps the first failure when closing hangs too", async () => {
+    const { run } = setup({
+      turnTimeoutMs: 20,
+      createAdapter: (provider, adapterSetup) => {
+        const adapter = new FakeAdapter(provider, adapterSetup);
+        adapter.script({ reject: "not signed in" });
+        adapter.close = () => new Promise<void>(() => {});
+        return adapter;
+      },
+    });
+
+    const { output } = await run();
+
+    expect(row(output, "claude", "prompt and resume")).toContain("not signed in; close: no result");
+  });
+
   it("goes on when the Codex version cannot be read", async () => {
     const { run } = setup({
       codexVersion: async () => {
@@ -204,10 +240,24 @@ describe("smoke runner", () => {
   });
 
   it("refuses an unknown option without contacting a provider", async () => {
-    const { run, made } = setup({ args: ["--yes", "--nope"] });
+    // A key pasted as an argument is not in the environment, so it cannot be recognized as one.
+    const { run, made } = setup({ args: ["--yes", "sk-pasted-key"] });
 
-    expect((await run()).code).toBe(2);
+    const { code, output } = await run();
+
+    expect(code).toBe(2);
+    expect(output).toContain("unknown option");
+    expect(output).not.toContain("sk-pasted-key");
     expect(made).toEqual([]);
+  });
+
+  // Tests never run tools/smoke.sh, so this reads it.
+  it("never prints an argument from the shell script", () => {
+    const script = readFileSync(new URL("../../../tools/smoke.sh", import.meta.url), "utf8");
+    const printing = script.split("\n").filter((line) => /\b(echo|printf|cat)\b/.test(line));
+
+    expect(printing.join("\n")).toContain("unknown option");
+    expect(printing.filter((line) => /\$(\{?arg\b|[@*\d]|\{[@*\d])/.test(line))).toEqual([]);
   });
 });
 

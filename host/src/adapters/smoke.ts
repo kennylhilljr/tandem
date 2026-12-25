@@ -53,13 +53,26 @@ function pinnedVersions(): Record<Provider, string> {
   };
 }
 
-// Runs one turn and returns its ref and everything the provider said. A turn that hangs fails, so
-// the checks after it still run.
+// Waits for a provider only so long, so that one that hangs does not stop the checks after it.
+async function within<T>(what: string, timeoutMs: number, work: () => Promise<T>): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<never>((_resolve, reject) => {
+    const error = new Error(`${what}: no result after ${timeoutMs / 1000}s`);
+    timer = setTimeout(() => reject(error), timeoutMs);
+  });
+  try {
+    return await Promise.race([work(), late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Runs one turn and returns its ref and everything the provider said.
 async function converse(
   begin: () => Promise<Turn>,
   timeoutMs: number,
 ): Promise<{ ref: string; answer: string }> {
-  const work = async () => {
+  return within("turn", timeoutMs, async () => {
     const turn = await begin();
     const messages: string[] = [];
     for await (const event of turn.events) {
@@ -71,20 +84,13 @@ async function converse(
       }
     }
     throw new Error("the turn ended without a result");
-  };
-  let timer: NodeJS.Timeout | undefined;
-  const late = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => reject(new Error(`no result after ${timeoutMs / 1000}s`)), timeoutMs);
   });
-  try {
-    return await Promise.race([work(), late]);
-  } finally {
-    clearTimeout(timer);
-  }
 }
 
 export async function runSmoke(options: SmokeOptions): Promise<number> {
   const { args, env, cwd, createAdapter, turnTimeoutMs = 180_000 } = options;
+  const close = (adapter: ProviderAdapter) =>
+    within("close", Math.min(turnTimeoutMs, 10_000), () => adapter.close());
   const word = options.word ?? (() => `zorb-${randomUUID().slice(0, 8)}`);
 
   // Collected before any are removed. Longest first, so no key is left partly visible.
@@ -95,9 +101,9 @@ export async function runSmoke(options: SmokeOptions): Promise<number> {
     secrets.reduce((result, secret) => result.replaceAll(secret, "[key removed]"), text);
   const print = (line: string) => options.print(clean(line));
 
-  const unknown = args.filter((arg) => arg !== "--yes" && arg !== "--api-key");
-  if (unknown.length > 0) {
-    print(`smoke: unknown option ${unknown.join(" ")}`);
+  if (args.some((arg) => arg !== "--yes" && arg !== "--api-key")) {
+    // The option is not shown, because it could be a key pasted by mistake.
+    print("smoke: unknown option, see --help");
     return 2;
   }
   const useKey = args.includes("--api-key");
@@ -161,10 +167,11 @@ export async function runSmoke(options: SmokeOptions): Promise<number> {
     }
     for (const adapter of opened) {
       try {
-        await adapter.close();
+        await close(adapter);
       } catch (error) {
+        // An earlier failure says more, so it stays first.
+        detail = ok ? messageOf(error) : `${detail}; ${messageOf(error)}`;
         ok = false;
-        detail = `closing failed: ${messageOf(error)}`;
       }
     }
     // Redacted before it is cut, so that no part of a key survives.
@@ -191,7 +198,8 @@ export async function runSmoke(options: SmokeOptions): Promise<number> {
     print(`${provider}: pinned version ${pinned[provider]}`);
     if (provider === "codex") {
       try {
-        print(`codex: installed version ${await options.codexVersion(env)}`);
+        const installed = await within("version", turnTimeoutMs, () => options.codexVersion(env));
+        print(`codex: installed version ${installed}`);
         print("Compare it with host/src/adapters/VERSIONS.md.");
       } catch (error) {
         const detail = clean(messageOf(error));
@@ -209,9 +217,9 @@ export async function runSmoke(options: SmokeOptions): Promise<number> {
       );
       print(`${provider}: the ${signin} worked`);
       // A new adapter, as after an app restart.
-      await first.close();
+      await close(first);
       const second = open();
-      await second.resume(ref);
+      await within("resume", turnTimeoutMs, () => second.resume(ref));
       const { answer } = await converse(
         () =>
           second.send(
@@ -301,4 +309,6 @@ async function main(): Promise<number> {
 const entry = process.argv[1];
 if (entry && import.meta.url === pathToFileURL(realpathSync(entry)).href) {
   process.exitCode = await main();
+  // A provider that would not close may still hold the process open.
+  setTimeout(() => process.exit(), 2000).unref();
 }

@@ -36,7 +36,8 @@ for arg in "$@"; do
   case "$arg" in
     --yes | --api-key) ;;
     *)
-      echo "smoke: unknown option $arg" >&2
+      # The option is not shown, because it could be a key pasted by mistake.
+      echo "smoke: unknown option" >&2
       usage >&2
       exit 2
       ;;
