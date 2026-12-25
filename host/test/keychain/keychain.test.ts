@@ -227,6 +227,45 @@ describe("createRedactor (TDM-SEC-001)", () => {
     expect(redact(String.raw`<k\xe9\x01/z>`)).toBe("<[redacted]>");
   });
 
+  it.each([
+    ["starts with a double quote", '"sk-marker'],
+    ["starts with a backslash", String.raw`\sk-marker`],
+    ["starts with a backslash and a quote", String.raw`\"sk-marker`],
+    ["ends with a double quote", 'sk-marker"'],
+    ["ends with a backslash", "sk-marker\\"],
+    ["ends with two backslashes", "sk-marker\\\\"],
+  ])("replaces exactly the key in nested JSON when it %s", (_name, key) => {
+    const { redact } = createRedactor([key]);
+    const nest = (value: string, depth: number): string =>
+      depth === 0 ? value : JSON.stringify({ value: nest(value, depth - 1) });
+    for (const depth of [0, 1, 2, 3]) {
+      expect(redact(nest(key, depth))).toBe(nest("[redacted]", depth));
+    }
+    expect(redact(JSON.stringify(key))).toBe('"[redacted]"');
+  });
+
+  it.each([
+    ["sk-marker-u", String.raw`sk-marker-\u0075`],
+    ["sk-marker-x", String.raw`sk-marker-\x78`],
+    ["sk-marker-x", String.raw`sk-marker-\\u0078`],
+    ["u-sk-marker", String.raw`\u0075-sk-marker`],
+    ['"sk-marker', String.raw`\u0022sk-marker`],
+    [String.raw`sk\marker`, String.raw`sk\u005cmarker`],
+    ["sk-marker\\", String.raw`sk-marker\u005C`],
+  ])("hides all of %s when a character is written as a code", (key, text) => {
+    const { redact } = createRedactor([key]);
+    expect(redact(`<${text}>`)).toBe("<[redacted]>");
+    expect(redact(`<${key}>`)).toBe("<[redacted]>");
+  });
+
+  it("stays fast on long runs of backslashes", () => {
+    const { redact } = createRedactor(['"sk', String.raw`\sk`, "sk\\", String.raw`a\b`]);
+    const text = `a${"\\".repeat(50_000)}`;
+    const started = performance.now();
+    expect(redact(text)).toBe(text);
+    expect(performance.now() - started).toBeLessThan(1_000);
+  });
+
   it("keeps hiding replaced and removed keys", async () => {
     const { keys, redactor } = setup();
     await keys.set("claude", MARKER);

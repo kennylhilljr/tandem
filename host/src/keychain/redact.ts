@@ -26,26 +26,45 @@ function characterPattern(char: string): { literal: string; escaped: string } {
   };
 }
 
+// Matches a run of backslashes in the key, which escaping can lengthen or write as codes.
+function backslashPattern(count: number, endsKey: boolean): string {
+  const { escaped } = characterPattern("\\");
+  // Each step takes one backslash or the code after one, so a long run is read only once.
+  const run = `(?:\\\\|(?<=\\\\)${escaped}){${count},}`;
+  if (!endsKey) return run;
+  // In nested JSON the backslashes that escape a quote after the key join the run. Leave those, so
+  // the JSON stays valid. Each level doubles the key's own and leaves 1, 3 or 7 for the quote.
+  const beforeQuote = [];
+  for (const level of [1, 2, 3]) {
+    for (let quoteLevel = 1; quoteLevel <= level; quoteLevel += 1) {
+      beforeQuote.push(`\\\\{${count * 2 ** level}}(?=\\\\{${2 ** quoteLevel - 1}}")`);
+    }
+  }
+  return `(?:${beforeQuote.join("|")}|${run})`;
+}
+
 // Matches the key as it is and escaped by JSON or by Node's inspect, however deeply nested. Each
 // level of escaping only adds backslashes, so any extra ones are accepted.
 function patternFor(key: string): RegExp {
-  let source = "";
-  let previous = "";
   // Runs of backslashes, and every other UTF-16 unit by itself.
-  for (const part of key.match(/\\+|[^\\]/g) ?? []) {
+  const parts = key.match(/\\+|[^\\]/g) ?? [];
+  // A match that begins with backslashes begins at the first of them. This also keeps a long run
+  // from being tried again at every position.
+  const runStart = "(?<!\\\\)";
+  const sources = parts.map((part, index) => {
+    const start = index === 0 ? runStart : "";
     if (part.startsWith("\\")) {
-      source += `\\\\{${part.length},}`;
-    } else {
-      const { literal, escaped } = characterPattern(part);
-      // The run before this character already took its backslashes. At the start of the key there
-      // is nothing to hide in them.
-      const optional = previous === "" || previous.startsWith("\\") ? "" : "\\\\*";
-      const required = previous.startsWith("\\") ? "" : "\\\\+";
-      source += `(?:${optional}${literal}|${required}${escaped})`;
+      return start + backslashPattern(part.length, index === parts.length - 1);
     }
-    previous = part;
-  }
-  return new RegExp(source, "g");
+    const { literal, escaped } = characterPattern(part);
+    // The run before this character already took its backslashes.
+    if (parts[index - 1]?.startsWith("\\")) return `(?:${escaped}|${literal})`;
+    // Backslashes before the key belong to it only if its first character is one that gets escaped.
+    const prefixed = index > 0 || /["'`/]/.test(part) ? `${start}\\\\*${literal}|` : "";
+    // The code comes first: "\u0075" is one character, not an escaped "u" and four digits.
+    return `(?:${start}\\\\+${escaped}|${prefixed}${literal})`;
+  });
+  return new RegExp(sources.join(""), "g");
 }
 
 export function createRedactor(keys: Iterable<string> = []): Redactor {
