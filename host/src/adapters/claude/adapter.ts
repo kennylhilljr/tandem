@@ -140,13 +140,20 @@ const PLAIN_HEADER = /^(accept|content-type|user-agent|anthropic-beta|anthropic-
 function headerKeys(line: string): string[] {
   const colon = line.indexOf(":");
   if (colon < 0) return [line];
-  if (PLAIN_HEADER.test(line.slice(0, colon).trim())) return [];
+  const name = line.slice(0, colon).trim();
+  if (PLAIN_HEADER.test(name)) return [];
   const value = line.slice(colon + 1).trim();
   const [, scheme = "", token = ""] = /^([A-Za-z][\w-]*)\s+(.+)$/.exec(value) ?? [];
   const keys = [line, value, token];
   if (scheme.toLowerCase() === "basic") {
     const pair = Buffer.from(token, "base64").toString("utf8");
     keys.push(pair, pair.slice(pair.indexOf(":") + 1));
+  }
+  if (name.toLowerCase() === "cookie") {
+    for (const cookie of value.split(";")) {
+      // Without an equals sign the whole cookie is its value. Quotes are not part of the key.
+      keys.push(cookie.slice(cookie.indexOf("=") + 1).trim().replace(/^"(.*)"$/, "$1"));
+    }
   }
   return keys;
 }

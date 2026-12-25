@@ -578,6 +578,11 @@ describe("keys (TDM-SEC-001)", () => {
     ["a second header", `anthropic-beta: some-beta\nX-Api-Key:${key}`, key],
     ["an encoded password", `Authorization: Basic ${btoa(`me:${key}`)}`, btoa(`me:${key}`)],
     ["a decoded password", `Authorization: Basic ${btoa(`me:${key}`)}`, key],
+    ["a cookie", `Cookie: session=${key}; region=us`, key],
+    ["a later cookie", `cookie: region=us;session=${key}`, key],
+    ["a quoted cookie", `Cookie: empty=; session="${key}"`, key],
+    ["a cookie with an equals sign", `Cookie: session=${key}==; region=us`, `${key}==`],
+    ["a cookie without a name", `Cookie: region=us; ${key}`, key],
   ])("removes %s of an inherited header by itself", async (_, headers, secret) => {
     vi.stubEnv("ANTHROPIC_CUSTOM_HEADERS", headers);
     const asked: ApprovalRequest[] = [];
