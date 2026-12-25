@@ -484,16 +484,26 @@ const DEPENDENCY_TABLES = ["dependencies", "build-dependencies", "build_dependen
 export function scanCargo(text: string): string[] {
   const manifest = parseToml(text);
   const targets = isTable(manifest.target) ? Object.values(manifest.target) : [];
-  // A workspace table can rename a crate that a member then takes with `workspace = true`.
-  const scopes = [manifest, manifest.workspace, ...targets].filter(isTable);
+  const scopes = [manifest, ...targets].filter(isTable);
+  // Listing a crate here only offers it. It counts once a scanned table takes it with `workspace = true`.
+  const workspace = isTable(manifest.workspace) ? manifest.workspace.dependencies : undefined;
+  const offered = isTable(workspace) ? workspace : {};
 
   const names = new Set<string>();
   for (const scope of scopes) {
     for (const table of DEPENDENCY_TABLES.map((name) => scope[name]).filter(isTable)) {
       for (const [name, spec] of Object.entries(table)) {
+        const inherits = isTable(spec) && "workspace" in spec;
+        if (inherits && !Object.hasOwn(offered, name)) {
+          // The entry is in a file this scan does not see, and it could rename the crate.
+          names.add(`${name} (workspace entry not found)`);
+          continue;
+        }
         names.add(name);
         // A renamed dependency, such as web = { package = "reqwest" }, is judged by both names.
-        if (isTable(spec) && typeof spec.package === "string") names.add(spec.package);
+        for (const source of inherits ? [spec, offered[name]] : [spec]) {
+          if (isTable(source) && typeof source.package === "string") names.add(source.package);
+        }
       }
     }
   }

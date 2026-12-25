@@ -243,6 +243,11 @@ describe("TDM-SEC-002 shell dependency scanner", () => {
     `dependencies = { serde = { package = "tinyget", version = "1" } }`,
     `[dependencies.serde]\nversion = "1"\npackage = 'tinyget'`,
     `[workspace.dependencies]\nserde = { package = "tinyget" }\n[dependencies]\nserde.workspace = true`,
+    `[workspace.dependencies]\nserde = { package = "tinyget" }\n[build-dependencies]\nserde = { workspace = true }`,
+    `[workspace.dependencies]\nserde = { package = "tinyget" }\n[target.'cfg(unix)'.dependencies]\nserde.workspace = true`,
+    `[workspace.dependencies]\ntinyget = "1"\n[dependencies]\ntinyget.workspace = true\n[dev-dependencies]\ntinyget.workspace = true`,
+    // The entry is in another file, where it could rename the crate.
+    `[dependencies]\nserde.workspace = true`,
     `[[bin]]\nname = "a"\n[dependencies] # shell\ntinyget = "1"`,
   ])("catches %j", (manifest) => {
     expect(scanCargo(manifest)).toHaveLength(1);
@@ -253,6 +258,9 @@ describe("TDM-SEC-002 shell dependency scanner", () => {
     `dev-dependencies = { tempfile = "3" }`,
     `[target.'cfg(unix)'.dev-dependencies]\ntempfile = "3"`,
     `[dev-dependencies.web]\npackage = "reqwest"`,
+    `[package]\nname = "shell"\nversion = "0.1.0"\n[workspace]\n[workspace.dependencies]\ntempfile = "3"\n[dev-dependencies]\ntempfile.workspace = true`,
+    `[workspace.dependencies]\nweb = { package = "reqwest", version = "0.12" }\n[target.'cfg(unix)'.dev-dependencies]\nweb.workspace = true`,
+    `[workspace.dependencies]\nserde = "1"\ntempfile = "3"\n[dependencies]\nserde.workspace = true`,
     `[package.metadata]\nnote = """\n[dependencies]\ntinyget = "1"\n"""`,
   ])("accepts %j", (manifest) => {
     expect(scanCargo(manifest)).toEqual([]);
