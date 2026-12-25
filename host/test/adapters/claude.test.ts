@@ -520,6 +520,108 @@ describe("keys (TDM-SEC-001)", () => {
     expect(bodies(seen)).toEqual([{ type: "error", body: { message: "sent [redacted]" } }]);
   });
 
+  it("removes a short inherited token", async () => {
+    vi.stubEnv("ANTHROPIC_AUTH_TOKEN", "abc1234");
+    const { adapter } = setup([
+      init(),
+      toolUse("t1", "Bash", { abc1234: "abc1234" }),
+      toolResult("t1", "ANTHROPIC_AUTH_TOKEN=abc1234"),
+      success(),
+    ]);
+
+    const seen = await collect((await adapter.start(input())).events);
+
+    expect(seen[1]?.body).toMatchObject({ output: "ANTHROPIC_AUTH_TOKEN=[redacted]" });
+    expect(JSON.stringify(seen)).not.toContain("abc1234");
+  });
+
+  // Each value also occurs in the names, types or identifiers of an event, or in the marker.
+  it.each(["t", "ok", "tool", "red", "message", "completed", "command", "r1"])(
+    "keeps the shape of events when the inherited token is %j",
+    async (token) => {
+      vi.stubEnv("ANTHROPIC_AUTH_TOKEN", token);
+      const { adapter } = setup([
+        init(),
+        messageStart("m1"),
+        delta(`<${token}>`),
+        reply("m1", `<${token}>`),
+        toolUse("t1", "Write", { file_path: "/w" }),
+        toolResult("t1", `<${token}>`, { result: { type: "create", filePath: "/w" } }),
+        { ask: { tool: "Bash", input: { command: `<${token}>` } } },
+        success(),
+      ]);
+
+      const seen = await collect((await adapter.start(input())).events);
+
+      expect(bodies(seen)).toMatchObject([
+        { type: "message_delta", body: { messageId: "m1", text: "<[redacted]>" } },
+        { type: "message_done", body: { messageId: "m1", text: "<[redacted]>" } },
+        { type: "tool_started", body: { toolId: "t1" } },
+        { type: "tool_finished", body: { toolId: "t1", status: "ok", output: "<[redacted]>" } },
+        { type: "file_changed", body: { change: "added" } },
+        {
+          type: "approval_requested",
+          body: { kind: "command", requestId: "r1", command: "<[redacted]>" },
+        },
+        completed,
+      ]);
+      expect(seen[1]?.raw).toMatchObject({
+        type: "assistant",
+        message: { id: "m1", content: [{ type: "text", text: "<[redacted]>" }] },
+      });
+    },
+  );
+
+  it.each([
+    ["a plain value", `X-Api-Key: ${key}`, key],
+    ["a bearer token", `Authorization: Bearer ${key}`, key],
+    ["a second header", `anthropic-beta: some-beta\nX-Api-Key:${key}`, key],
+    ["an encoded password", `Authorization: Basic ${btoa(`me:${key}`)}`, btoa(`me:${key}`)],
+    ["a decoded password", `Authorization: Basic ${btoa(`me:${key}`)}`, key],
+  ])("removes %s of an inherited header by itself", async (_, headers, secret) => {
+    vi.stubEnv("ANTHROPIC_CUSTOM_HEADERS", headers);
+    const asked: ApprovalRequest[] = [];
+    const { adapter } = setup([
+      init(),
+      toolUse("t1", "Bash", { command: "env" }),
+      toolResult("t1", `got ${secret}, some-beta`),
+      { ask: { tool: "Bash", input: { command: `echo ${secret}` } } },
+      { throws: `bad ${secret}` },
+    ]);
+    const onApproval = async (request: ApprovalRequest) => {
+      asked.push(request);
+      return "allow" as const;
+    };
+
+    const seen = await collect((await adapter.start(input({ onApproval }))).events);
+
+    expect(seen[1]?.body).toMatchObject({ output: "got [redacted], some-beta" });
+    expect(asked).toMatchObject([{ command: "echo [redacted]" }]);
+    expect(seen.at(-1)?.body).toEqual({ message: "bad [redacted]" });
+    expect(JSON.stringify(seen)).not.toContain(secret);
+  });
+
+  it("hides most of a key at the end of a completed message as it does in the deltas", async () => {
+    const partial = "it is test-key-val";
+    const fake = fakeQuery([
+      init(),
+      messageStart("m1"),
+      delta(partial),
+      reply("m1", partial),
+      success(partial),
+    ]);
+    const adapter = new ClaudeAdapter({ query: fake.query, keySupplier: async () => key });
+
+    const seen = await collect((await adapter.start(input())).events);
+
+    expect(streamed(seen)).toBe("it is [redacted]");
+    expect(seen.find((event) => event.type === "message_done")?.body).toEqual({
+      messageId: "m1",
+      text: "it is [redacted]",
+    });
+    expect(JSON.stringify(seen)).not.toContain("test-key-val");
+  });
+
   it("removes both keys when one is the start of the other", async () => {
     vi.stubEnv("ANTHROPIC_AUTH_TOKEN", `${key}-longer`);
     const fake = fakeQuery([
