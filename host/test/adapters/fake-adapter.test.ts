@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type { ApprovalDecision, SharedContext, TurnInput } from "../../src/adapters/contract.js";
 import type { AgentEvent } from "../../src/adapters/events.js";
-import { createGate, FakeAdapter } from "../fakes/fake-adapter.js";
+import { createGate, FakeAdapter, type Step } from "../fakes/fake-adapter.js";
 
 const shared: SharedContext = { mcpServers: [] };
 
@@ -272,6 +272,59 @@ describe("fake adapter", () => {
     expect(fake.isRunning(running.ref)).toBe(true);
     gate.open();
     expect(types(await collect(running.events))).toEqual(["turn_done"]);
+  });
+
+  it("gives a fork of a resumed conversation a new ref", async () => {
+    const earlier = await new FakeAdapter("claude").start(turn());
+    const restarted = new FakeAdapter("claude");
+
+    await restarted.resume(earlier.ref);
+
+    expect(await restarted.fork(earlier.ref)).not.toBe(earlier.ref);
+  });
+
+  it("keeps a resumed turn reachable when another chat starts", async () => {
+    const earlier = await new FakeAdapter("claude").start(turn());
+    const restarted = new FakeAdapter("claude");
+    const gate = createGate();
+    restarted.script({ steps: [{ wait: gate }] });
+    const resumed = await restarted.send(earlier.ref, turn());
+    await gate.reached;
+
+    const other = await restarted.start(turn());
+    await collect(other.events);
+
+    expect(other.ref).not.toBe(resumed.ref);
+    expect(restarted.isRunning(resumed.ref)).toBe(true);
+    await restarted.interrupt(resumed.ref);
+    expect(await collect(resumed.events)).toMatchObject([
+      { type: "turn_done", body: { status: "interrupted" } },
+    ]);
+  });
+
+  it("records a start and a send whose key lookup fails", async () => {
+    const fake = new FakeAdapter("claude", {
+      keySupplier: async () => {
+        throw new Error("key unavailable");
+      },
+    });
+
+    await expect(fake.start(turn({ seed: "packet" }))).rejects.toThrow("key unavailable");
+    await expect(fake.send("r", turn({ seed: "catch-up" }))).rejects.toThrow("key unavailable");
+
+    expect(fake.calls).toMatchObject([
+      { op: "start", seed: "packet", keySupplied: false },
+      { op: "send", ref: "r", seed: "catch-up", keySupplied: false },
+    ]);
+    expect(fake.calls[0]).not.toHaveProperty("ref");
+  });
+
+  it("scripts an approval only through the step that asks the handler", () => {
+    // The type check fails if emit accepts this event, because it would skip onApproval.
+    // @ts-expect-error approval_requested must be scripted with an approval step
+    const step: Step = { emit: { type: "approval_requested", body: command } };
+
+    expect(step).toBeDefined();
   });
 
   it("asks the key supplier and never records the key", async () => {

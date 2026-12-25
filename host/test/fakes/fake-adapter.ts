@@ -44,7 +44,10 @@ export function createGate(): Gate {
   };
 }
 
-export type Step = { emit: NormalizedEvent } | { approval: ApprovalRequest } | { wait: Gate };
+// An approval has its own step, which emits approval_requested and asks the handler.
+type EmittedEvent = Exclude<NormalizedEvent, { type: "approval_requested" }>;
+
+export type Step = { emit: EmittedEvent } | { approval: ApprovalRequest } | { wait: Gate };
 
 // What the next start or send does. A script with `reject` fails before acceptance. A script
 // whose steps have no turn_done or error completes the turn after the last step.
@@ -55,6 +58,7 @@ type TurnRecord = {
   message: string;
   seed?: string;
   shared: SharedContext;
+  // Stays false when the key lookup fails.
   keySupplied: boolean;
 };
 
@@ -109,6 +113,8 @@ export class FakeAdapter implements ProviderAdapter {
   readonly #scripts: TurnScript[] = [];
   readonly #summaries: string[] = [];
   readonly #running = new Map<string, RunningTurn>();
+  // Every ref issued or passed in, so a new ref never names an existing conversation.
+  readonly #knownRefs = new Set<string>();
   #refs = 0;
   #closed = false;
 
@@ -133,15 +139,19 @@ export class FakeAdapter implements ProviderAdapter {
   }
 
   async start(input: TurnInput): Promise<Turn> {
-    const call: Call = { op: "start", ...(await this.#record(input)) };
+    const call: Call = { op: "start", ...this.#record(input) };
     this.calls.push(call);
+    call.keySupplied = await this.#lookUpKey();
     const script = this.#accept();
     call.ref = this.#newRef();
     return this.#run(call.ref, input, script);
   }
 
   async send(ref: string, input: TurnInput): Promise<Turn> {
-    this.calls.push({ op: "send", ref, ...(await this.#record(input)) });
+    const call: Call = { op: "send", ref, ...this.#record(input) };
+    this.calls.push(call);
+    this.#knownRefs.add(ref);
+    call.keySupplied = await this.#lookUpKey();
     if (this.isRunning(ref)) throw new Error(`a turn is already running on ${ref}`);
     return this.#run(ref, input, this.#accept());
   }
@@ -153,11 +163,13 @@ export class FakeAdapter implements ProviderAdapter {
 
   async resume(ref: string): Promise<void> {
     this.calls.push({ op: "resume", ref });
+    this.#knownRefs.add(ref);
     this.#checkOpen();
   }
 
   async fork(ref: string): Promise<string> {
     this.calls.push({ op: "fork", ref });
+    this.#knownRefs.add(ref);
     this.#checkOpen();
     return this.#newRef();
   }
@@ -174,9 +186,12 @@ export class FakeAdapter implements ProviderAdapter {
     for (const ref of this.#running.keys()) this.#stop(ref);
   }
 
-  async #record({ cwd, message, seed, shared }: TurnInput): Promise<TurnRecord> {
-    const keySupplied = (await this.options.keySupplier?.()) !== undefined;
-    return { cwd, message, ...(seed === undefined ? {} : { seed }), shared, keySupplied };
+  #record({ cwd, message, seed, shared }: TurnInput): TurnRecord {
+    return { cwd, message, ...(seed === undefined ? {} : { seed }), shared, keySupplied: false };
+  }
+
+  async #lookUpKey(): Promise<boolean> {
+    return (await this.options.keySupplier?.()) !== undefined;
   }
 
   #checkOpen(): void {
@@ -184,8 +199,13 @@ export class FakeAdapter implements ProviderAdapter {
   }
 
   #newRef(): string {
-    this.#refs += 1;
-    return `${this.provider}-ref-${this.#refs}`;
+    let ref: string;
+    do {
+      this.#refs += 1;
+      ref = `${this.provider}-ref-${this.#refs}`;
+    } while (this.#knownRefs.has(ref));
+    this.#knownRefs.add(ref);
+    return ref;
   }
 
   #accept(): Step[] {
