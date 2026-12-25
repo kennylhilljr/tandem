@@ -266,10 +266,17 @@ describe("Codex adapter", () => {
       ],
       { interruptGraceMs: 10 },
     );
-    const turn = await adapter.start(turnInput());
+    // An answer that takes a while, as a person's does.
+    const onApproval = () =>
+      new Promise<ApprovalDecision>((resolve) => setTimeout(() => resolve("allow"), 20));
+    const turn = await adapter.start(turnInput({ onApproval }));
     await expect(adapter.interrupt(turn.ref)).rejects.toThrow("busy");
     await finished();
-    await children[0]!.play(t.reply("t1", "u1", "still here"));
+    await children[0]!.play([
+      ask,
+      { client: { id: 100, result: { decision: "accept" } } },
+      ...t.reply("t1", "u1", "still here"),
+    ]);
     expect(said(await drain(turn))).toEqual(["still here"]);
   });
 
@@ -421,6 +428,70 @@ describe("Codex adapter", () => {
     expect(JSON.stringify(child.received)).not.toContain(key);
     expect(JSON.stringify(events)).not.toContain(key);
     expect(said(events)).toEqual(["the key is [key removed]"]);
+  });
+
+  // TDM-SEC-001
+  it("keeps a key from agent commands while the child that got it runs", async () => {
+    const keys = ["test-key-value", undefined];
+    const { adapter, children, finished } = setup(
+      [
+        [
+          ...opening(),
+          t.turnCompleted("t1", "u1"),
+          ...t.threadStart(4, "t2"),
+          ...t.turnStart(5, "t2", "u2"),
+          t.turnCompleted("t2", "u2"),
+          { exit: 0 },
+        ],
+        [...t.handshake, ...t.threadStart(2, "t3"), ...t.turnStart(3, "t3", "u3")],
+      ],
+      { keySupplier: async () => keys.shift() },
+    );
+    await drain(await adapter.start(turnInput()));
+    await drain(await adapter.start(turnInput()));
+    await adapter.start(turnInput());
+    await finished();
+
+    const excludes = children.map((child) =>
+      child.received
+        .filter(({ method }) => method === "thread/start")
+        .map(({ params }) => {
+          const { config } = params as { config: Record<string, unknown> };
+          return config["shell_environment_policy.exclude"];
+        }),
+    );
+    const names = ["CODEX_API_KEY", "OPENAI_API_KEY"];
+    // The second child never had the key.
+    expect(excludes).toEqual([[names, names], [undefined]]);
+    expect(children[1]!.env).not.toHaveProperty("CODEX_API_KEY");
+  });
+
+  // TDM-SEC-001
+  it("still keeps the key from commands when a replaced child exits late", async () => {
+    const keys = ["test-key-value", "test-key-value", undefined];
+    const { adapter, children, finished } = setup(
+      [
+        opening(),
+        [
+          ...opening("u2"),
+          t.turnCompleted("t1", "u2"),
+          ...t.threadStart(4, "t2", {
+            config: { "shell_environment_policy.exclude": ["CODEX_API_KEY", "OPENAI_API_KEY"] },
+          }),
+          ...t.turnStart(5, "t2", "u3"),
+        ],
+      ],
+      { keySupplier: async () => keys.shift() },
+    );
+    const lost = await adapter.start(turnInput());
+    // The exit is held back until the next child runs.
+    children[0]!.kill = () => true;
+    children[0]!.stdout.end();
+    expect(bare(await drain(lost)).at(-1)?.type).toBe("error");
+    await drain(await adapter.start(turnInput()));
+    children[0]!.exit(0);
+    await adapter.start(turnInput());
+    await finished();
   });
 
   it("leaves the environment alone without a key", async () => {

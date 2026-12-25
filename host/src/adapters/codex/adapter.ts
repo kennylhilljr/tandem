@@ -80,7 +80,8 @@ type Run = {
   readonly stream: EventStream;
   readonly items: Map<string, CodexItem>;
   // Resolves when the turn is interrupted or over, so a waiting approval is given up.
-  readonly stopped: Promise<void>;
+  // Replaced when Codex refuses the interrupt.
+  stopped: Promise<void>;
   markStopped: () => void;
   // True once `turn/start` is on its way, so notifications and a lost child concern this turn.
   live: boolean;
@@ -88,6 +89,12 @@ type Run = {
   interrupted: boolean;
   timer?: NodeJS.Timeout;
 };
+
+function stopSignal(): Pick<Run, "stopped" | "markStopped"> {
+  let markStopped!: () => void;
+  const stopped = new Promise<void>((resolve) => (markStopped = resolve));
+  return { stopped, markStopped };
+}
 
 export class CodexAdapter implements ProviderAdapter {
   readonly provider = "codex";
@@ -102,6 +109,9 @@ export class CodexAdapter implements ProviderAdapter {
   // Every key seen, to remove from anything that leaves the adapter.
   readonly #keys = new Set<string>();
   #key: string | undefined;
+  #child: CodexChild | undefined;
+  // True when the latest child was given a key, which it holds until it exits.
+  #childHasKey = false;
   // The skill folder the current child was told about.
   #skills: { folder: string | undefined; applied: Promise<unknown> } | undefined;
   #closed = false;
@@ -224,6 +234,7 @@ export class CodexAdapter implements ProviderAdapter {
     // A new child has loaded nothing.
     this.#forget();
     const key = this.#key;
+    this.#childHasKey = key !== undefined;
     const spawn = this.#options.spawn ?? defaultSpawn;
     const child =
       key === undefined
@@ -232,18 +243,23 @@ export class CodexAdapter implements ProviderAdapter {
           spawn(command, [...args, "--disable", "shell_snapshot"], {
             env: { ...env, ...Object.fromEntries(KEY_VARIABLES.map((name) => [name, key])) },
           });
-    child.on("exit", () => this.#forget());
+    this.#child = child;
+    // A replaced child may exit late, and says nothing about the one that runs now.
+    child.on("exit", () => {
+      if (this.#child === child) this.#forget();
+    });
     return child;
   }
 
   #forget(): void {
     this.#loaded.clear();
     this.#skills = undefined;
+    this.#childHasKey = false;
   }
 
   // What has to happen before a thread request: the key is known and the skill folder is set.
   async #prepare(shared: SharedContext | undefined): Promise<void> {
-    this.#key = await this.#options.keySupplier?.();
+    this.#key = (await this.#options.keySupplier?.()) || undefined;
     if (this.#key) this.#keys.add(this.#key);
     if (!shared) return;
     const folder = shared.skillFolder;
@@ -272,8 +288,11 @@ export class CodexAdapter implements ProviderAdapter {
       approvals_reviewer: "user",
       "sandbox_workspace_write.network_access": false,
       "sandbox_workspace_write.writable_roots": [],
-      // Commands the agent runs do not get the key.
-      ...(this.#key ? { "shell_environment_policy.exclude": KEY_VARIABLES } : {}),
+      // Commands the agent runs do not get the key. The running child may hold one that is no longer
+      // supplied, and a child about to start gets the current one.
+      ...(this.#childHasKey || this.#key
+        ? { "shell_environment_policy.exclude": KEY_VARIABLES }
+        : {}),
     };
   }
 
@@ -298,16 +317,13 @@ export class CodexAdapter implements ProviderAdapter {
   #reserve(threadId: string, input: TurnInput): Run {
     this.#checkOpen();
     if (this.#runs.has(threadId)) throw new Error(`a turn is already running on ${threadId}`);
-    let markStopped!: () => void;
-    const stopped = new Promise<void>((resolve) => (markStopped = resolve));
     const run: Run = {
       threadId,
       cwd: input.cwd,
       onApproval: input.onApproval,
       stream: new EventStream(),
       items: new Map(),
-      stopped,
-      markStopped,
+      ...stopSignal(),
       live: false,
       interrupted: false,
     };
@@ -376,6 +392,7 @@ export class CodexAdapter implements ProviderAdapter {
       clearTimeout(run.timer);
       delete run.timer;
       run.interrupted = false;
+      Object.assign(run, stopSignal());
       throw error;
     }
   }

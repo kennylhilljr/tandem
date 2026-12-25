@@ -11,7 +11,7 @@ The documentation could not be read: network access to learn.chatgpt.com was den
 - Codex's `shell_snapshot` feature is on by default and saves the shell environment to a file, so a child that holds a key is started with `--disable shell_snapshot`.
 - Commands the agent runs do not get the key: `shell_environment_policy.exclude` names both variables. This replaces the user's own exclude list for Tandem threads.
 - The key is replaced with "[key removed]" in events, approval requests and error messages. A key split across two message deltas would not be caught.
-- A running child keeps the key it started with. A changed key applies to the next child.
+- A running child keeps the key it started with. A changed or removed key applies to the next child. Until then the exclude list above stays in place, even when the supplier no longer returns a key.
 - If a saved Codex sign-in takes priority over the variables, the smoke check will show it. The next thing to try is `account/login/start` with `cli_auth_credentials_store` set to `ephemeral`, which the generated schema lists as a store that is not a file.
 
 ## Protocol
