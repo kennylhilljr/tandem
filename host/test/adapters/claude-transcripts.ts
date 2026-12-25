@@ -57,10 +57,12 @@ export const failure = (...errors: string[]) =>
 export const unknown = message({ type: "something_new", payload: 1 });
 
 // `ask` calls canUseTool. `hang` waits for the abort, then throws as the SDK does.
+// `until` waits for the test and ignores the abort, like messages that were already queued.
 export type Step =
   | SDKMessage
   | { ask: { tool: string; input: Record<string, unknown>; requestId?: string } }
   | { hang: true }
+  | { until: Promise<void> }
   | { throws: string };
 
 export type Recorded = { prompt: string; options: Options };
@@ -86,6 +88,8 @@ export function fakeQuery(...scripts: Step[][]) {
             signal?.addEventListener("abort", () => resolve());
           });
           throw new Error("aborted");
+        } else if ("until" in step) {
+          await step.until;
         } else if ("throws" in step) {
           throw new Error(step.throws);
         } else {

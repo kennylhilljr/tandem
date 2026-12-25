@@ -25,6 +25,36 @@ export type QueryFunction = (params: {
 
 export const SUMMARY_MODEL = "claude-haiku-5-5";
 
+// Environment variables that can hold a provider key the host inherited. The adapter reads them
+// only to remove their values from what it emits.
+export const INHERITED_KEYS = [
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "ANTHROPIC_AWS_API_KEY",
+  "ANTHROPIC_CUSTOM_HEADERS",
+  "ANTHROPIC_FOUNDRY_API_KEY",
+  "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
+  "ANTHROPIC_IDENTITY_TOKEN",
+  "AWS_BEARER_TOKEN_BEDROCK",
+  "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+  "AWS_SECRET_ACCESS_KEY",
+  "AWS_SESSION_TOKEN",
+  "CLAUDE_CODE_ARTIFACTS_API_TOKEN",
+  "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE",
+  "CLAUDE_CODE_GATEWAY_HINT_HEADERS",
+  "CLAUDE_CODE_HFI_BEARER_TOKEN",
+  "CLAUDE_CODE_MCP_SERVE_AUTH_TOKEN",
+  "CLAUDE_CODE_MEMORY_API_TOKEN",
+  "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "CLAUDE_CODE_SESSIONS_OAUTH_TOKEN",
+  "CLAUDE_CODE_SESSION_ACCESS_TOKEN",
+  "CLAUDE_CODE_SESSION_IDENTITY_TOKEN",
+  "CLAUDE_CODE_SLACK_TAG_TOKEN",
+  "CODEX_API_KEY",
+  "OPENAI_API_KEY",
+];
+
 const SUMMARY_PROMPT = "Summarize the text in the user message. Reply with the summary only.";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -71,16 +101,68 @@ function keyOptions(key: string | undefined): Options {
   return key ? { env: { ...process.env, ANTHROPIC_API_KEY: key } } : {};
 }
 
-// Removes the key from anything that leaves the adapter, for example the output of a command that
-// printed its environment.
-function redact<T>(value: T, key: string | undefined): T {
-  if (!key) return value;
-  if (typeof value === "string") return value.replaceAll(key, "[redacted]") as T;
-  if (Array.isArray(value)) return value.map((item) => redact(item, key)) as T;
-  if (typeof value !== "object" || value === null) return value;
-  return Object.fromEntries(
-    Object.entries(value).map(([name, item]) => [name, redact(item, key)]),
-  ) as T;
+const REDACTED = "[redacted]";
+
+// Removes keys from anything that leaves the adapter, for example the output of a command that
+// printed its environment. The keys stay in a private field, so no caller can reach them.
+class Redactor {
+  // Longest first, so a key that starts with another key is removed whole.
+  #keys: string[] = [];
+
+  constructor() {
+    for (const name of INHERITED_KEYS) {
+      // Custom headers hold one header on each line.
+      for (const value of process.env[name]?.split(/[\r\n]+/) ?? []) {
+        // A shorter value is a placeholder, and removing it would garble ordinary text.
+        if (value.length >= 8) this.add(value);
+      }
+    }
+  }
+
+  add(key: string | undefined): void {
+    if (key) this.#keys = [...this.#keys, key].sort((a, b) => b.length - a.length);
+  }
+
+  apply<T>(value: T): T {
+    if (this.#keys.length === 0) return value;
+    if (typeof value === "string") {
+      return this.#keys.reduce((text, key) => text.replaceAll(key, REDACTED), value as string) as T;
+    }
+    if (Array.isArray(value)) return value.map((item) => this.apply(item)) as T;
+    if (typeof value !== "object" || value === null) return value;
+    return Object.fromEntries(
+      Object.entries(value).map(([name, item]) => [this.apply(name), this.apply(item)]),
+    ) as T;
+  }
+
+  // How much of streamed text can be shown now. The rest could be the start of a key.
+  safeLength(text: string): number {
+    let end = text.length;
+    for (const key of this.#keys) {
+      let keep = Math.min(key.length - 1, text.length);
+      while (keep > 0 && !key.startsWith(text.slice(-keep))) keep -= 1;
+      end = Math.min(end, text.length - keep);
+    }
+    // Never cut through a whole key, or neither half would be recognized.
+    for (let moved = true; moved; ) {
+      moved = false;
+      for (const key of this.#keys) {
+        const at = text.lastIndexOf(key, end - 1);
+        if (end > 0 && at >= 0 && at + key.length > end) {
+          end = at;
+          moved = true;
+        }
+      }
+    }
+    return end;
+  }
+
+  // Held text that turned out not to grow into a key. Most of a key is still worth hiding.
+  release(held: string): string {
+    const text = this.apply(held);
+    const revealing = this.#keys.some((key) => key.startsWith(text) && text.length * 2 > key.length);
+    return revealing ? REDACTED : text;
+  }
 }
 
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
@@ -95,42 +177,66 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
+type Delta = AgentEvent & { type: "message_delta" };
+
+function withText(event: Delta, text: string): Delta {
+  const raw = event.raw as { event: object };
+  return {
+    type: "message_delta",
+    body: { messageId: event.body.messageId, text },
+    raw: { ...raw, event: { ...raw.event, delta: { type: "text_delta", text } } },
+  };
+}
+
 class EventStream implements AsyncIterable<AgentEvent> {
   readonly #events: AgentEvent[] = [];
-  // Per message, the end of the streamed text that could be the start of the key.
-  readonly #held = new Map<string, string>();
+  readonly #redactor: Redactor;
+  // The end of the streaming message that could be the start of a key, not yet redacted.
+  #held: Delta | undefined;
   #changed = deferred<void>();
   ended = false;
-  key: string | undefined;
+
+  constructor(redactor: Redactor) {
+    this.#redactor = redactor;
+  }
 
   // Events after the one that ends the turn are dropped.
   push(event: AgentEvent): void {
     if (this.ended) return;
-    const safe = this.#safe(event);
-    if (!safe) return;
-    this.#events.push(safe);
-    if (endsTurn(safe)) this.ended = true;
-    this.#changed.resolve();
-    this.#changed = deferred<void>();
+    if (event.type === "message_delta") {
+      this.#pushDelta(event);
+      return;
+    }
+    const heldId = this.#held?.body.messageId;
+    // Other events, such as a subagent's tools, can arrive in the middle of a message.
+    if (endsTurn(event) || (event.type === "message_done" && event.body.messageId === heldId)) {
+      this.#release();
+    }
+    this.#add(event);
   }
 
-  // The key can arrive split over several deltas, so a possible start of it waits for the rest.
-  #safe(event: AgentEvent): AgentEvent | undefined {
-    const key = this.key;
-    if (!key || event.type !== "message_delta") return redact(event, key);
-    const { messageId } = event.body;
-    const joined = redact((this.#held.get(messageId) ?? "") + event.body.text, key);
-    let keep = Math.min(key.length - 1, joined.length);
-    while (keep > 0 && !key.startsWith(joined.slice(-keep))) keep -= 1;
-    this.#held.set(messageId, joined.slice(joined.length - keep));
-    const text = joined.slice(0, joined.length - keep);
-    if (!text) return undefined;
-    const raw = event.raw as { event: { delta: object } };
-    return {
-      type: "message_delta",
-      body: { messageId, text },
-      raw: redact({ ...raw, event: { ...raw.event, delta: { type: "text_delta", text } } }, key),
-    };
+  // A key can arrive split over several deltas, so a possible start of one waits for the rest.
+  #pushDelta(event: Delta): void {
+    if (this.#held?.body.messageId !== event.body.messageId) this.#release();
+    const text = (this.#held?.body.text ?? "") + event.body.text;
+    const end = this.#redactor.safeLength(text);
+    this.#held = end < text.length ? withText(event, text.slice(end)) : undefined;
+    if (end === 0) return;
+    const shown = text.slice(0, end);
+    this.#add(shown === event.body.text ? event : withText(event, shown));
+  }
+
+  #release(): void {
+    const held = this.#held;
+    this.#held = undefined;
+    if (held) this.#add(withText(held, this.#redactor.release(held.body.text)));
+  }
+
+  #add(event: AgentEvent): void {
+    this.#events.push(this.#redactor.apply(event));
+    if (endsTurn(event)) this.ended = true;
+    this.#changed.resolve();
+    this.#changed = deferred<void>();
   }
 
   async *[Symbol.asyncIterator](): AsyncGenerator<AgentEvent> {
@@ -150,7 +256,8 @@ class EventStream implements AsyncIterable<AgentEvent> {
 
 class RunningTurn {
   readonly controller = new AbortController();
-  readonly stream = new EventStream();
+  readonly redactor = new Redactor();
+  readonly stream = new EventStream(this.redactor);
   readonly accepted = deferred<Turn>();
   readonly stopped = deferred<void>();
   ref: string | undefined;
@@ -195,9 +302,7 @@ export class ClaudeAdapter implements ProviderAdapter {
   async interrupt(ref: string): Promise<void> {
     const turn = this.#running.get(ref);
     if (!turn || turn.stream.ended) return;
-    // The next fork takes the interrupted turn too.
-    this.#tips.delete(ref);
-    turn.stop();
+    this.#stop(turn);
   }
 
   // The SDK reattaches on the next send, so there is only the ref to check.
@@ -217,9 +322,10 @@ export class ClaudeAdapter implements ProviderAdapter {
     this.#checkOpen();
     const controller = new AbortController();
     this.#live.add(controller);
-    let key: string | undefined;
+    const redactor = new Redactor();
     try {
-      key = await this.#options.keySupplier?.();
+      const key = await this.#options.keySupplier?.();
+      redactor.add(key);
       this.#checkOpen();
       const messages = this.#query({
         prompt: text,
@@ -242,11 +348,11 @@ export class ClaudeAdapter implements ProviderAdapter {
         if (message.type !== "result") continue;
         const failure = resultFailure(message);
         if (failure !== undefined) throw new Error(failure);
-        if (message.subtype === "success") return redact(message.result, key);
+        if (message.subtype === "success") return redactor.apply(message.result);
       }
       throw new Error("Claude returned no summary");
     } catch (error) {
-      throw new Error(redact(messageOf(error), key));
+      throw new Error(redactor.apply(messageOf(error)));
     } finally {
       this.#live.delete(controller);
     }
@@ -258,6 +364,13 @@ export class ClaudeAdapter implements ProviderAdapter {
       if (item instanceof RunningTurn) item.stop();
       else item.abort();
     }
+  }
+
+  // An interrupted turn may have stopped part way, so a later fork takes all of it. This is done
+  // now, because a newer turn may be running by the time the old query finishes.
+  #stop(turn: RunningTurn): void {
+    if (turn.ref !== undefined) this.#tips.delete(turn.ref);
+    turn.stop();
   }
 
   #checkOpen(): void {
@@ -281,14 +394,13 @@ export class ClaudeAdapter implements ProviderAdapter {
 
   // Never rejects: a failure rejects `accepted`, or ends the stream once the turn is accepted.
   async #run(turn: RunningTurn, input: TurnInput, branch?: Partial<Options>): Promise<void> {
-    const { stream, controller } = turn;
+    const { stream, controller, redactor } = turn;
     const claimed = turn.ref;
-    let key: string | undefined;
     let sessionId: string | undefined;
     try {
-      key = await this.#options.keySupplier?.();
+      const key = await this.#options.keySupplier?.();
       if (controller.signal.aborted) return;
-      stream.key = key;
+      redactor.add(key);
       const map = createMapper();
       let tip: string | undefined;
 
@@ -313,6 +425,8 @@ export class ClaudeAdapter implements ProviderAdapter {
 
       // Read to the end even after the result, so the Claude process can exit by itself.
       for await (const message of messages) {
+        // Messages queued before the abort must not touch a conversation that has moved on.
+        if (controller.signal.aborted) return;
         if (sessionId === undefined) {
           if (message.type === "system" && message.subtype === "init") {
             sessionId = message.session_id;
@@ -334,15 +448,13 @@ export class ClaudeAdapter implements ProviderAdapter {
       if (sessionId === undefined) throw new Error("Claude ended before it started the turn");
       if (!stream.ended) throw new Error("Claude ended the turn without a result");
     } catch (error) {
-      const message = redact(messageOf(error), key);
+      const message = redactor.apply(messageOf(error));
       turn.accepted.reject(new Error(message));
       if (sessionId !== undefined && !stream.ended) {
         this.#tips.delete(sessionId);
         stream.push({ type: "error", body: { message }, raw: null });
       }
     } finally {
-      // An interrupted turn may have stopped part way, so a later fork takes all of it.
-      if (controller.signal.aborted && sessionId !== undefined) this.#tips.delete(sessionId);
       this.#live.delete(turn);
       for (const ref of [claimed, sessionId]) {
         if (ref !== undefined && this.#running.get(ref) === turn) this.#running.delete(ref);
@@ -375,7 +487,7 @@ export class ClaudeAdapter implements ProviderAdapter {
       });
       let decision;
       try {
-        const answer = input.onApproval(redact(request, turn.stream.key));
+        const answer = input.onApproval(turn.redactor.apply(request));
         decision = await Promise.race([answer, turn.stopped.promise, abandoned]);
       } catch {
         // No answer is a refusal.
@@ -384,7 +496,7 @@ export class ClaudeAdapter implements ProviderAdapter {
       if (turn.controller.signal.aborted || decision === undefined) return stopped;
       if (decision === "allow") return { behavior: "allow" };
       if (decision === "cancel") {
-        turn.stop();
+        this.#stop(turn);
         return stopped;
       }
       return { behavior: "deny", message: "The user denied this action." };

@@ -1,6 +1,7 @@
 // The Claude adapter against a fake query(). The real one never runs.
-import { describe, expect, it } from "vitest";
-import { ClaudeAdapter, SUMMARY_MODEL } from "../../src/adapters/claude/adapter.js";
+import { inspect } from "node:util";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ClaudeAdapter, INHERITED_KEYS, SUMMARY_MODEL } from "../../src/adapters/claude/adapter.js";
 import type { ApprovalDecision, TurnInput } from "../../src/adapters/contract.js";
 import type { AgentEvent, ApprovalRequest } from "../../src/adapters/events.js";
 import {
@@ -45,6 +46,18 @@ async function collect(events: AsyncIterable<AgentEvent>): Promise<AgentEvent[]>
 const bodies = (events: AgentEvent[]) => events.map(({ type, body }) => ({ type, body }));
 const interrupted = { type: "turn_done", body: { status: "interrupted" } };
 const completed = { type: "turn_done", body: { status: "completed" } };
+
+const streamed = (events: AgentEvent[]) =>
+  events.flatMap((event) => (event.type === "message_delta" ? [event.body.text] : [])).join("");
+const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+// Keys on the machine that runs the tests must not change the results.
+beforeEach(() => {
+  for (const name of INHERITED_KEYS) vi.stubEnv(name, undefined);
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
 
 describe("start and streaming", () => {
   it("takes the ref from init and streams deltas, the message and the end", async () => {
@@ -364,6 +377,49 @@ describe("interrupt, resume and fork", () => {
     expect(calls[0]?.options).not.toHaveProperty("resumeSessionAt");
   });
 
+  it("keeps a new turn reachable when an interrupted one delivers a late init", async () => {
+    let release!: () => void;
+    const until = new Promise<void>((resolve) => (release = resolve));
+    const { adapter } = setup([{ until }, init(), success()], [init(), { hang: true }]);
+    const first = adapter.send(SESSION, input());
+    const refused = expect(first).rejects.toThrow("interrupted");
+    await settle();
+    await adapter.interrupt(SESSION);
+    await refused;
+    const { events } = await adapter.send(SESSION, input());
+
+    release();
+    await settle();
+
+    await expect(adapter.send(SESSION, input())).rejects.toThrow("already running");
+    await adapter.interrupt(SESSION);
+    expect(bodies(await collect(events))).toEqual([interrupted]);
+  });
+
+  it.each(["before", "after"])(
+    "keeps the fork point of a newer turn when one interrupted %s init ends late",
+    async (when) => {
+      let release!: () => void;
+      const until = new Promise<void>((resolve) => (release = resolve));
+      const { adapter, calls } = setup(
+        when === "before" ? [{ until }, init()] : [init(), { until }, success()],
+        [init(), reply("m1", "one"), success()],
+        [init(FORKED), success()],
+      );
+      const first = adapter.send(SESSION, input()).catch(() => undefined);
+      await settle();
+      await adapter.interrupt(SESSION);
+      await first;
+      await collect((await adapter.send(SESSION, input())).events);
+
+      release();
+      await settle();
+      await adapter.send(await adapter.fork(SESSION), input());
+
+      expect(calls[2]?.options.resumeSessionAt).toBe(REPLY);
+    },
+  );
+
   it("refuses work after close", async () => {
     const { adapter, calls } = setup();
     await adapter.close();
@@ -400,8 +456,134 @@ describe("keys (TDM-SEC-001)", () => {
     const emitted = JSON.stringify(seen);
     expect(emitted).not.toContain(key);
     expect(emitted).not.toContain("test-");
-    const streamed = seen.flatMap((e) => (e.type === "message_delta" ? [e.body.text] : []));
-    expect(streamed.join("")).toBe("the key is [redacted] ok");
+    expect(streamed(seen)).toBe("the key is [redacted] ok");
+  });
+
+  it("does not expose the key on the returned turn", async () => {
+    const fake = fakeQuery([init(), success()]);
+    const adapter = new ClaudeAdapter({ query: fake.query, keySupplier: async () => key });
+
+    const turn = await adapter.start(input());
+
+    for (const value of [turn, turn.events]) {
+      expect(JSON.stringify(value)).not.toContain(key);
+      expect(inspect(value, { depth: null, showHidden: true })).not.toContain(key);
+    }
+  });
+
+  it("removes an inherited key while leaving the sign-in alone", async () => {
+    vi.stubEnv("ANTHROPIC_API_KEY", key);
+    const leak = `ANTHROPIC_API_KEY=${key}`;
+    const asked: ApprovalRequest[] = [];
+    const fake = fakeQuery(
+      [
+        init(),
+        messageStart("m1"),
+        delta("it is test-key"),
+        delta("-value"),
+        toolUse("t1", "Bash", { command: "env" }),
+        toolResult("t1", leak),
+        { ask: { tool: "Bash", input: { command: `echo ${key}` } } },
+        { throws: leak },
+      ],
+      [{ throws: leak }],
+      [success(leak)],
+      [{ throws: leak }],
+    );
+    const adapter = new ClaudeAdapter({ query: fake.query, keySupplier: async () => undefined });
+    const onApproval = async (request: ApprovalRequest) => {
+      asked.push(request);
+      return "allow" as const;
+    };
+
+    const seen = await collect((await adapter.start(input({ onApproval }))).events);
+    const errors = [
+      await adapter.start(input()).catch(String),
+      await adapter.summarize({ cwd: "/work", text: "t" }),
+      await adapter.summarize({ cwd: "/work", text: "t" }).catch(String),
+    ];
+
+    expect(seen.map((event) => event.type)).toContain("tool_finished");
+    expect(streamed(seen)).toBe("it is [redacted]");
+    expect(asked).toMatchObject([{ command: "echo [redacted]" }]);
+    expect(JSON.stringify([seen, errors])).not.toContain(key);
+    expect(errors.every((text) => String(text).includes("[redacted]"))).toBe(true);
+    for (const call of fake.calls) expect(call.options).not.toHaveProperty("env");
+  });
+
+  it("removes each inherited header line by itself", async () => {
+    vi.stubEnv("ANTHROPIC_CUSTOM_HEADERS", `X-One: 1234\nX-Key: ${key}`);
+    const { adapter } = setup([init(), { throws: `sent X-Key: ${key}` }]);
+
+    const seen = await collect((await adapter.start(input())).events);
+
+    expect(bodies(seen)).toEqual([{ type: "error", body: { message: "sent [redacted]" } }]);
+  });
+
+  it("removes both keys when one is the start of the other", async () => {
+    vi.stubEnv("ANTHROPIC_AUTH_TOKEN", `${key}-longer`);
+    const fake = fakeQuery([
+      init(),
+      messageStart("m1"),
+      delta(`a ${key}`),
+      delta(`-longer b ${key} c`),
+      success(),
+    ]);
+    const adapter = new ClaudeAdapter({ query: fake.query, keySupplier: async () => key });
+
+    const seen = await collect((await adapter.start(input())).events);
+
+    expect(streamed(seen)).toBe("a [redacted] b [redacted] c");
+  });
+
+  it("never streams the start of a key that ends the way it begins", async () => {
+    const looped = "abc-middle-abc";
+    const fake = fakeQuery([init(), messageStart("m1"), delta(`x ${looped}`), delta(" y"), success()]);
+    const adapter = new ClaudeAdapter({ query: fake.query, keySupplier: async () => looped });
+
+    const seen = await collect((await adapter.start(input())).events);
+
+    expect(streamed(seen)).toBe("x [redacted] y");
+  });
+
+  it("streams text that ends like the start of the key before the message is done", async () => {
+    const fake = fakeQuery([
+      init(),
+      messageStart("m1"),
+      delta("Here are the test"),
+      reply("m1", "Here are the test"),
+      success(),
+    ]);
+    const adapter = new ClaudeAdapter({ query: fake.query, keySupplier: async () => key });
+
+    const seen = await collect((await adapter.start(input())).events);
+
+    expect(bodies(seen)).toEqual([
+      { type: "message_delta", body: { messageId: "m1", text: "Here are the " } },
+      { type: "message_delta", body: { messageId: "m1", text: "test" } },
+      { type: "message_done", body: { messageId: "m1", text: "Here are the test" } },
+      completed,
+    ]);
+    expect(seen[1]?.raw).toMatchObject({
+      type: "stream_event",
+      event: { delta: { type: "text_delta", text: "test" } },
+    });
+  });
+
+  it.each([
+    ["shows a short", "Here are the test", "Here are the test"],
+    ["hides a long", "it is test-key-val", "it is [redacted]"],
+  ])("%s partial key when interrupted", async (_, sent, shown) => {
+    const fake = fakeQuery([init(), messageStart("m1"), delta(sent), { hang: true }]);
+    const adapter = new ClaudeAdapter({ query: fake.query, keySupplier: async () => key });
+    const { ref, events } = await adapter.start(input());
+    await settle();
+
+    await adapter.interrupt(ref);
+
+    const seen = await collect(events);
+    expect(streamed(seen)).toBe(shown);
+    expect(seen.at(-1)).toMatchObject(interrupted);
   });
 
   it("sets no environment when the supplier has no key", async () => {
