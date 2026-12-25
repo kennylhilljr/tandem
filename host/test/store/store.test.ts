@@ -221,17 +221,55 @@ describe("transaction", () => {
     expect(store.listEvents(seeded.chat.id).map((e) => e.body)).toEqual([{ text: "outer" }]);
   });
 
-  it("refuses asynchronous work, which would commit too early", () => {
+  it("refuses an async function without running it", async () => {
     const store = openStore();
     const seeded = seed(store);
+    let ran = false;
 
     expect(() =>
+      // @ts-expect-error The signature excludes work that returns a promise.
       store.transaction(async () => {
+        ran = true;
         say(store, seeded, "early");
+        await Promise.resolve();
+        say(store, seeded, "late");
       }),
     ).toThrow(/synchronous/);
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(ran).toBe(false);
     expect(store.listEvents(seeded.chat.id)).toEqual([]);
   });
+
+  it.each(["directly", "in a nested transaction"])(
+    "refuses a promise returned %s, and the writes that follow it",
+    async (how) => {
+      const store = openStore();
+      const seeded = seed(store);
+      let pending: Promise<unknown> = Promise.resolve();
+      const later = async () => {
+        say(store, seeded, "early");
+        await Promise.resolve();
+        say(store, seeded, "late");
+      };
+      const start = () => {
+        pending = later();
+      };
+
+      expect(() =>
+        // @ts-expect-error The signature excludes work that returns a promise.
+        store.transaction(() => {
+          if (how === "directly") start();
+          else store.transaction(start);
+          return pending;
+        }),
+      ).toThrow(/synchronous/);
+
+      await expect(pending).rejects.toThrow(/refused/);
+      expect(store.listEvents(seeded.chat.id)).toEqual([]);
+      expect(say(store, seeded, "unrelated").seq).toBe(1);
+    },
+  );
 });
 
 describe("the file", () => {
@@ -303,6 +341,67 @@ describe("redaction", () => {
         expect(String(value), table).not.toContain("marker");
       }
     }
+  });
+
+  it("TDM-SEC-001: refuses a caller's id that holds a key", () => {
+    const store = openStore({ redact });
+    const { chat } = seed(store);
+    const id = `id-${KEY}`;
+    const attempts = [
+      () => store.createProject({ id, name: "P", repoPath: "/other", defaultProvider: "claude" }),
+      () => store.createChat({ ...chat, id }),
+      () => store.createSegment({ id, chatId: chat.id, provider: "codex" }),
+    ];
+
+    for (const attempt of attempts) {
+      expect(attempt).toThrow(/id contains text that must be redacted/);
+      expect(attempt).not.toThrow(/marker/);
+    }
+    const raw = openRaw();
+    for (const table of ["project", "chat", "segment"]) {
+      const rows = raw.prepare(`SELECT * FROM ${table}`).all();
+      expect(rows, table).toHaveLength(1);
+      expect(rows.flatMap((row) => Object.values(row)).join(), table).not.toContain("marker");
+    }
+    expect(store.createChat({ ...chat, id: "chosen" }).id).toBe("chosen");
+  });
+
+  it("keeps every entry when redacted keys collide", () => {
+    const store = openStore({ redact: (text) => text.replace(/sk-\w+/g, "[redacted]") });
+    const { chat, segment } = seed(store);
+    const payload = {
+      list: [{ "sk-a": 1, "sk-b": { "sk-c": 2, "[redacted]": 3 }, "[redacted]": 4, "[redacted] (2)": 5 }],
+    };
+    const stored = {
+      list: [
+        {
+          "[redacted] (3)": 1,
+          "[redacted] (4)": { "[redacted] (2)": 2, "[redacted]": 3 },
+          "[redacted]": 4,
+          "[redacted] (2)": 5,
+        },
+      ],
+    };
+
+    store.appendEvent({
+      chatId: chat.id,
+      segmentId: segment.id,
+      type: "tool_started",
+      body: { toolId: "1", name: "run", input: payload },
+      raw: payload,
+    });
+    store.createPacket({
+      chatId: chat.id,
+      fromSegmentId: segment.id,
+      toSegmentId: segment.id,
+      kind: "handoff",
+      packet: payload,
+    });
+
+    const [event] = store.listEvents(chat.id);
+    expect(event?.raw).toEqual(stored);
+    expect(event?.body).toMatchObject({ input: stored });
+    expect(store.listPackets(chat.id)[0]?.packet).toEqual(stored);
   });
 
   it("changes nothing by default", () => {

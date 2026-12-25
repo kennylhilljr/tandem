@@ -1,6 +1,8 @@
 // The SQLite store (PRD-01). Events can be added and read, never changed.
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { types } from "node:util";
 import { SCHEMA, SCHEMA_VERSION } from "./schema.js";
 import type {
   Chat,
@@ -24,6 +26,9 @@ export type StoreOptions = {
   now?: () => number;
 };
 
+// One call to `transaction`. `refused` is set when its work turned out to be asynchronous.
+type Scope = { refused: boolean; parent: Scope | undefined };
+
 const PROJECT = `SELECT id, name, repo_path AS repoPath, default_provider AS defaultProvider
   FROM project`;
 const CHAT = `SELECT id, project_id AS projectId, title, current_provider AS currentProvider,
@@ -40,6 +45,8 @@ export class Store {
   readonly #db: DatabaseSync;
   readonly #redact: (text: string) => string;
   readonly #now: () => number;
+  // Follows work across an await, so a refused transaction can block the writes that come later.
+  readonly #scope = new AsyncLocalStorage<Scope>();
   #depth = 0;
 
   constructor(path: string, options: StoreOptions = {}) {
@@ -58,16 +65,21 @@ export class Store {
     this.#db.close();
   }
 
-  // Runs `work` as one unit: an error rolls back all of its writes. It may be nested.
-  transaction<T>(work: () => T): T {
+  // Runs `work` as one unit: an error rolls back all of its writes. It may be nested. The work must
+  // be synchronous, because a transaction cannot stay open across an await.
+  transaction<T>(work: () => T extends PromiseLike<unknown> ? never : T): T {
+    if (types.isAsyncFunction(work)) throw new Error("transaction work must be synchronous");
+    this.#checkScope();
+    const scope: Scope = { refused: false, parent: this.#scope.getStore() };
     const depth = this.#depth;
     const savepoint = `level_${depth}`;
     this.#db.exec(depth === 0 ? "BEGIN IMMEDIATE" : `SAVEPOINT ${savepoint}`);
     this.#depth += 1;
     try {
-      const result = work();
-      if (result instanceof Promise) {
-        result.catch(() => {});
+      const result: T = this.#scope.run(scope, work);
+      if (isThenable(result)) {
+        // Rolling back does not stop the work, so its later writes must fail too.
+        scope.refused = true;
         throw new Error("transaction work must be synchronous");
       }
       this.#db.exec(depth === 0 ? "COMMIT" : `RELEASE ${savepoint}`);
@@ -85,7 +97,7 @@ export class Store {
   }
 
   createProject(input: NewProject): Project {
-    const id = input.id ?? randomUUID();
+    const id = this.#newId(input.id);
     this.#run(
       "INSERT INTO project (id, name, repo_path, default_provider) VALUES (?, ?, ?, ?)",
       id,
@@ -113,7 +125,7 @@ export class Store {
   }
 
   createChat(input: NewChat): Chat {
-    const id = input.id ?? randomUUID();
+    const id = this.#newId(input.id);
     this.#run(
       `INSERT INTO chat (id, project_id, title, current_provider, status, worktree_path, branch,
         base_commit, last_activity_at) VALUES (?, ?, ?, ?, 'idle', ?, ?, ?, ?)`,
@@ -152,7 +164,7 @@ export class Store {
   }
 
   createSegment(input: NewSegment): Segment {
-    const id = input.id ?? randomUUID();
+    const id = this.#newId(input.id);
     this.#run(
       `INSERT INTO segment (id, chat_id, position, provider, provider_ref)
         SELECT ?, ?, coalesce(max(position), 0) + 1, ?, ? FROM segment WHERE chat_id = ?`,
@@ -281,12 +293,41 @@ export class Store {
       if (typeof item === "string") return this.#redact(item);
       if (Array.isArray(item)) return item.map(clean);
       if (item === null || typeof item !== "object") return item;
-      return Object.fromEntries(
-        Object.entries(item).map(([key, entry]) => [this.#redact(key), clean(entry)]),
-      );
+      const entries = Object.entries(item);
+      const names = this.#redactKeys(entries.map(([key]) => key));
+      return Object.fromEntries(entries.map(([, entry], i) => [names[i], clean(entry)]));
     };
     // The first round trip applies toJSON and drops what JSON cannot hold.
     return JSON.stringify(clean(JSON.parse(JSON.stringify(value ?? null))));
+  }
+
+  // Numbers a redacted key whose name is taken, so that no entry replaces another. Keys that
+  // redaction leaves alone keep their names.
+  #redactKeys(keys: string[]): string[] {
+    const redacted = keys.map((key) => this.#redact(key));
+    const taken = new Set(redacted.filter((name, i) => name === keys[i]));
+    return redacted.map((name, i) => {
+      if (name === keys[i]) return name;
+      let free = name;
+      for (let n = 2; taken.has(free); n += 1) free = `${name} (${n})`;
+      taken.add(free);
+      return free;
+    });
+  }
+
+  // An id is refused rather than redacted, because the caller goes on using the one it chose.
+  #newId(chosen: string | undefined): string {
+    if (chosen === undefined) return randomUUID();
+    if (this.#redact(chosen) !== chosen) {
+      throw new Error("the id contains text that must be redacted");
+    }
+    return chosen;
+  }
+
+  #checkScope(): void {
+    for (let scope = this.#scope.getStore(); scope !== undefined; scope = scope.parent) {
+      if (scope.refused) throw new Error("this write belongs to a transaction that was refused");
+    }
   }
 
   #redactOptional<T extends string | null | undefined>(text: T): T {
@@ -311,6 +352,7 @@ export class Store {
   }
 
   #run(sql: string, ...values: SQLInputValue[]) {
+    this.#checkScope();
     return this.#db.prepare(sql).run(...values);
   }
 
@@ -326,6 +368,10 @@ export class Store {
       .all(...values)
       .map((row) => ({ ...row }) as T);
   }
+}
+
+function isThenable(value: unknown): boolean {
+  return typeof (value as { then?: unknown } | null | undefined)?.then === "function";
 }
 
 type EventRow = Omit<EventRecord, "body" | "raw"> & { body: string; raw: string };
