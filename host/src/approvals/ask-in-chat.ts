@@ -1,6 +1,7 @@
 // Interim version of the PRD-05 approval gate: every request waits for the user's answer. It has
 // no rules, overrides, storage, audit log or timeout, and it never allows anything by itself.
 // Open requests live in memory only; the chat service records requests and answers as events.
+// Callers and the listener only ever get copies, so they cannot change an open request.
 import { randomUUID } from "node:crypto";
 import type { ApprovalDecision } from "../adapters/contract.js";
 import type { ApprovalDecider, DeciderInput, PendingApproval } from "./decider.js";
@@ -20,11 +21,11 @@ export class AskInChat implements ApprovalDecider {
   }
 
   request(input: DeciderInput): Promise<ApprovalDecision> {
-    const approval: PendingApproval = { ...input, id: randomUUID() };
     return new Promise((resolve) => {
+      const approval: PendingApproval = { ...structuredClone(input), id: randomUUID() };
       this.#open.set(approval.id, { approval, resolve });
       try {
-        this.#listener({ type: "opened", approval });
+        this.#listener({ type: "opened", approval: structuredClone(approval) });
       } catch (error) {
         // Nobody may know about this request, so nobody could answer it.
         this.#open.delete(approval.id);
@@ -46,13 +47,21 @@ export class AskInChat implements ApprovalDecider {
     const cancelled = this.#ofChat(chatId);
     // Settle all of them first, so a failing listener cannot leave one open.
     for (const open of cancelled) this.#settle(open, "cancel");
+    const errors: unknown[] = [];
     for (const { approval } of cancelled) {
-      this.#listener({ type: "settled", approval, decision: "cancel" });
+      try {
+        this.#listener({ type: "settled", approval, decision: "cancel" });
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    if (errors.length > 0) {
+      throw new AggregateError(errors, `The listener failed for chat "${chatId}" cancellations.`);
     }
   }
 
   pending(chatId: string): PendingApproval[] {
-    return this.#ofChat(chatId).map((open) => open.approval);
+    return this.#ofChat(chatId).map((open) => structuredClone(open.approval));
   }
 
   #ofChat(chatId: string): Open[] {

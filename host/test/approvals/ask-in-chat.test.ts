@@ -103,4 +103,43 @@ describe("AskInChat (TDM-APR-001)", () => {
     await expect(decider.request(input("a"))).rejects.toThrow("cannot record");
     expect(decider.pending("a")).toEqual([]);
   });
+
+  it("keeps its records apart from the objects callers see (TDM-APR-001)", async () => {
+    const { decider, updates } = setup();
+    const given = input("a");
+    const decision = decider.request(given);
+    const id = decider.pending("a")[0]!.id;
+    const opened = updates[0]!.approval;
+
+    for (const exposed of [given, opened, decider.pending("a")[0]!]) {
+      Object.assign(exposed, { id: "changed", chatId: "b" });
+      Object.assign(exposed.request, { command: "changed" });
+    }
+
+    expect(decider.pending("b")).toEqual([]);
+    expect(decider.pending("a")).toEqual([{ ...input("a"), id }]);
+    decider.answer(id, "deny");
+    await expect(decision).resolves.toBe("deny");
+    expect(updates[1]!.approval).toEqual({ ...input("a"), id });
+    expect(decider.pending("a")).toEqual([]);
+    expect(() => decider.answer(id, "allow")).toThrow(/unknown or already settled/);
+  });
+
+  it("notifies every cancellation even if the listener fails (TDM-APR-001)", async () => {
+    const notified: string[] = [];
+    const decider = new AskInChat((update) => {
+      if (update.type !== "settled") return;
+      notified.push(update.approval.id);
+      if (notified.length === 1) throw new Error("cannot record");
+    });
+    const first = decider.request(input("a", "r1"));
+    const second = decider.request(input("a", "r2"));
+    const ids = decider.pending("a").map((approval) => approval.id);
+
+    expect(() => decider.cancelAll("a")).toThrow(AggregateError);
+
+    expect(notified).toEqual(ids);
+    await expect(first).resolves.toBe("cancel");
+    await expect(second).resolves.toBe("cancel");
+  });
 });
