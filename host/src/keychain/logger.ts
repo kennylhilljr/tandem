@@ -18,6 +18,7 @@ export function createLogger(redactor: Redactor): Logger {
     info: (message) => write("info", message),
     warn: (message) => write("warn", message),
     error: (message, error) => {
+      // The redactor also knows how inspect escapes a string.
       // No length limit: a key cut short would no longer match the redactor.
       const detail = error === undefined ? "" : `\n${inspect(error, { maxStringLength: null })}`;
       write("error", message + detail);

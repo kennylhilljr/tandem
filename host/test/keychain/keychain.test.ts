@@ -4,7 +4,7 @@ import { inspect } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { KeychainError } from "../../src/keychain/keychain.js";
 import { createLogger } from "../../src/keychain/logger.js";
-import { ProviderKeys } from "../../src/keychain/provider-keys.js";
+import { createProviderKeys } from "../../src/keychain/provider-keys.js";
 import { createRedactor } from "../../src/keychain/redact.js";
 import { FakeAdapter } from "../fakes/fake-adapter.js";
 import { FakeKeychain } from "../fakes/fake-keychain.js";
@@ -15,8 +15,8 @@ const SECOND = "sk-marker-key-0002";
 function setup() {
   const keychain = new FakeKeychain();
   const redactor = createRedactor();
-  const keys = new ProviderKeys(keychain, redactor);
-  return { keychain, redactor, keys, supply: keys.supplierFor("claude") };
+  const { keys, supplierFor } = createProviderKeys(keychain, redactor);
+  return { keychain, redactor, keys, supplierFor, supply: supplierFor("claude") };
 }
 
 async function failure(promise: Promise<unknown>): Promise<Error> {
@@ -32,7 +32,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("ProviderKeys (TDM-SEC-001)", () => {
+describe("createProviderKeys (TDM-SEC-001)", () => {
   it("sets, replaces and removes a key", async () => {
     const { keychain, keys, supply } = setup();
     await expect(keys.has("claude")).resolves.toBe(false);
@@ -53,12 +53,12 @@ describe("ProviderKeys (TDM-SEC-001)", () => {
   });
 
   it("keeps the providers apart", async () => {
-    const { keys, supply } = setup();
+    const { keys, supplierFor, supply } = setup();
     await keys.set("claude", MARKER);
     await keys.set("codex", SECOND);
     await keys.remove("claude");
     await expect(supply()).resolves.toBeUndefined();
-    await expect(keys.supplierFor("codex")()).resolves.toBe(SECOND);
+    await expect(supplierFor("codex")()).resolves.toBe(SECOND);
   });
 
   it("reads a stored key once, then supplies it from memory", async () => {
@@ -77,12 +77,25 @@ describe("ProviderKeys (TDM-SEC-001)", () => {
   });
 
   it("supplies an adapter", async () => {
-    const { keys } = setup();
+    const { keys, supplierFor } = setup();
     await keys.set("codex", MARKER);
-    const adapter = new FakeAdapter("codex", { keySupplier: keys.supplierFor("codex") });
+    const adapter = new FakeAdapter("codex", { keySupplier: supplierFor("codex") });
     const input = { cwd: "/work", message: "hi", shared: { mcpServers: [] } };
     await adapter.start({ ...input, onApproval: async () => "deny" });
     expect(adapter.calls).toMatchObject([{ op: "start", keySupplied: true }]);
+  });
+
+  it("gives a holder of the key management object no way to get a key", async () => {
+    const { keys } = setup();
+    await keys.set("claude", MARKER);
+    expect(Reflect.ownKeys(keys).sort()).toEqual(["has", "remove", "set"]);
+    expect(Object.getPrototypeOf(keys)).toBe(Object.prototype);
+    const results = [
+      await keys.has("claude"),
+      await keys.set("claude", MARKER),
+      await keys.remove("claude"),
+    ];
+    expect(results).toEqual([true, undefined, undefined]);
   });
 
   it("does not show a loaded key when inspected or serialized", async () => {
@@ -202,6 +215,18 @@ describe("createRedactor (TDM-SEC-001)", () => {
     expect(redact(`${MARKER}-longer`)).toBe("[redacted]");
   });
 
+  it("leaves no part of a key when known keys overlap", () => {
+    const { redact } = createRedactor(["token=sk-", MARKER, "abab"]);
+    expect(redact(`<token=${MARKER}>`)).toBe("<[redacted]>");
+    expect(redact("<ababab>")).toBe("<[redacted]>");
+  });
+
+  it("catches unicode and hex escapes", () => {
+    const { redact } = createRedactor(["k\u00e9\u0001/z"]);
+    expect(redact(String.raw`<k\u00E9\u0001\/z>`)).toBe("<[redacted]>");
+    expect(redact(String.raw`<k\xe9\x01/z>`)).toBe("<[redacted]>");
+  });
+
   it("keeps hiding replaced and removed keys", async () => {
     const { keys, redactor } = setup();
     await keys.set("claude", MARKER);
@@ -257,6 +282,26 @@ describe("createLogger (TDM-SEC-001)", () => {
     expect(text).toContain("cause [redacted]");
     expect(text).toContain("keychain.test.ts");
     expect(text).not.toContain(MARKER);
+  });
+
+  it.each([
+    ["a double quote and a backslash", String.raw`sk-abc"def\ghi`],
+    ["every kind of quote", "sk-abc\"d'e`f\\ghi"],
+    ["a control character", "sk-abc\"\u0001def\\ghi"],
+  ])("hides a key with %s in error details", (_name, key) => {
+    const { lines } = capture();
+    const logger = createLogger(createRedactor([key]));
+    const cause = Object.assign(new Error("inner"), { nested: { key } });
+    const error = Object.assign(new Error("failed", { cause }), {
+      detail: key,
+      body: JSON.stringify({ key }),
+    });
+    logger.error("it failed", error);
+    logger.error("it failed", key);
+
+    const text = lines.join("");
+    expect(text.match(/\[redacted\]/g)).toHaveLength(4);
+    expect(text).not.toMatch(/abc|def|ghi/);
   });
 
   it("does not cut a key in half inside a long property", () => {

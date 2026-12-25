@@ -1,5 +1,6 @@
-// Holds provider keys for the adapters (TDM-SEC-001). A loaded key stays in this object's memory
-// and leaves it only through a key supplier. Everyone else can only ask whether a key exists.
+// Holds provider keys for the adapters (TDM-SEC-001). A loaded key stays in memory here and leaves
+// only through a key supplier. Managing keys and supplying them are separate objects, so code that
+// manages keys cannot read one.
 import type { KeySupplier, Provider } from "../adapters/contract.js";
 import { KeychainError, type Keychain, type KeychainFailure } from "./keychain.js";
 import type { Redactor } from "./redact.js";
@@ -25,7 +26,34 @@ export class ProviderKeyError extends Error {
   }
 }
 
-export class ProviderKeys {
+// Safe to hand to any caller: nothing here returns a key.
+export type ProviderKeys = {
+  // Rejects when the Keychain cannot be read, which is not the same as having no key.
+  has(provider: Provider): Promise<boolean>;
+  set(provider: Provider, key: string): Promise<void>;
+  remove(provider: Provider): Promise<void>;
+};
+
+export type ProviderKeyAccess = {
+  keys: ProviderKeys;
+  // The only way to get a key out. Keep it in the code that creates the adapters.
+  supplierFor(provider: Provider): KeySupplier;
+};
+
+export function createProviderKeys(keychain: Keychain, redactor: Redactor): ProviderKeyAccess {
+  const store = new KeyStore(keychain, redactor);
+  return {
+    keys: {
+      has: async (provider) => (await store.load(provider)) !== undefined,
+      set: (provider, key) => store.set(provider, key),
+      remove: (provider) => store.remove(provider),
+    },
+    supplierFor: (provider) => () => store.load(provider),
+  };
+}
+
+// Not exported, because whoever holds it can read the keys.
+class KeyStore {
   readonly #keychain: Keychain;
   readonly #redactor: Redactor;
   readonly #loaded = new Map<Provider, string>();
@@ -35,11 +63,6 @@ export class ProviderKeys {
   constructor(keychain: Keychain, redactor: Redactor) {
     this.#keychain = keychain;
     this.#redactor = redactor;
-  }
-
-  // Rejects when the Keychain cannot be read, which is not the same as having no key.
-  async has(provider: Provider): Promise<boolean> {
-    return (await this.#load(provider)) !== undefined;
   }
 
   async set(provider: Provider, key: string): Promise<void> {
@@ -63,12 +86,7 @@ export class ProviderKeys {
     });
   }
 
-  // The only way to get a key out. Pass the result to that provider's adapter and nothing else.
-  supplierFor(provider: Provider): KeySupplier {
-    return () => this.#load(provider);
-  }
-
-  #load(provider: Provider): Promise<string | undefined> {
+  load(provider: Provider): Promise<string | undefined> {
     return this.#run(provider, "read", async () => {
       const loaded = this.#loaded.get(provider);
       if (loaded !== undefined) return loaded;
