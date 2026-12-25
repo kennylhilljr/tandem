@@ -13,6 +13,7 @@ The protocol types in `codex/protocol.ts` are hand-written and no Codex version 
 The smoke check must confirm these against the installed version, then record that version here:
 
 - The `codex app-server` command speaks one JSON object per line on stdio, without a `jsonrpc` field.
+- A response carries exactly one of `result` and `error`, and an error has an integer `code` and a text `message`. Anything else is skipped, and its request keeps waiting.
 - `initialize` takes `clientInfo` (`name`, `title`, `version`), and is followed by the `initialized` notification.
 - `thread/start`, `thread/resume` and `thread/fork` take `cwd`, `model`, `approvalPolicy`, `sandbox` and `config`, and return `thread.id`. Resume and fork take `threadId`.
 - The values of `approvalPolicy` (`untrusted`, `on-request`, `never`) and `sandbox` (`read-only`, `workspace-write`, `danger-full-access`).

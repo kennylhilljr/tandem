@@ -115,28 +115,43 @@ export class RpcClient {
       this.#skip(line, "it is not JSON");
       return;
     }
-    if (typeof message !== "object" || message === null) {
+    if (!isObject(message)) {
       this.#skip(line, "it is not a message");
       return;
     }
 
-    const { id, method, params, result, error } = message as Record<string, unknown>;
-    const hasId = typeof id === "number" || typeof id === "string";
-    if (typeof method === "string") {
-      if (hasId) void this.#answer(id, method, params);
-      else this.#deliver(method, params);
-    } else if (hasId && ("result" in message || "error" in message)) {
-      const pending = this.#pending.get(id);
-      if (!pending) {
-        this.#skip(line, "no request is waiting for it");
-        return;
-      }
-      this.#pending.delete(id);
-      if ("error" in message) pending.reject(toRpcError(error));
-      else pending.resolve(result);
-    } else {
-      this.#skip(line, "it is not a message");
+    const { id, method, params, result, error } = message;
+    if ("id" in message && typeof id !== "number" && typeof id !== "string") {
+      this.#skip(line, "its id is not a number or text");
+      return;
     }
+    const hasResult = "result" in message;
+    const hasError = "error" in message;
+
+    if ("method" in message) {
+      if (typeof method !== "string" || hasResult || hasError) {
+        this.#skip(line, "it is not a valid request or notification");
+      } else if (id === undefined) {
+        this.#deliver(method, params);
+      } else {
+        void this.#answer(id as Id, method, params);
+      }
+      return;
+    }
+
+    const failure = hasError ? toRpcError(error) : undefined;
+    if (id === undefined || hasResult === hasError || (hasError && !failure)) {
+      this.#skip(line, "it is not a valid response");
+      return;
+    }
+    const pending = this.#pending.get(id as Id);
+    if (!pending) {
+      this.#skip(line, "no request is waiting for it");
+      return;
+    }
+    this.#pending.delete(id as Id);
+    if (failure) pending.reject(failure);
+    else pending.resolve(result);
   }
 
   #skip(line: string, why: string): void {
@@ -168,10 +183,14 @@ export class RpcClient {
   }
 }
 
-function toRpcError(error: unknown): RpcError {
-  const { code, message } = (error ?? {}) as { code?: unknown; message?: unknown };
-  return new RpcError(
-    typeof code === "number" ? code : INTERNAL_ERROR,
-    typeof message === "string" ? message : "codex app-server returned an error",
-  );
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+// Nothing when the value is not a JSON-RPC error object.
+function toRpcError(error: unknown): RpcError | undefined {
+  if (!isObject(error)) return undefined;
+  const { code, message } = error;
+  if (!Number.isInteger(code) || typeof message !== "string") return undefined;
+  return new RpcError(code as number, message);
 }

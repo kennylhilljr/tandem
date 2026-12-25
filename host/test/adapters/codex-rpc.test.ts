@@ -110,6 +110,37 @@ describe("Codex JSON-RPC client", () => {
     expect(warnings.join()).not.toContain("private-text");
   });
 
+  it.each([
+    { id: false, method: "private-text" },
+    { id: null, method: "private-text" },
+    { id: {}, method: "private-text" },
+    { id: 1, method: 5, result: "private-text" },
+    { id: 1, method: "private-text", result: {} },
+    { id: 1 },
+    { id: "1", result: "private-text" },
+    { id: 1, result: "private-text", error: null },
+    { id: 1, result: "private-text", error: { code: 1, message: "private-text" } },
+    { id: 1, error: null },
+    { id: 1, error: "private-text" },
+    { id: 1, error: { message: "private-text" } },
+    { id: 1, error: { code: 1.5, message: "private-text" } },
+    { id: 1, error: { code: 1 } },
+  ])("skips the invalid envelope %j and keeps the request waiting", async (envelope) => {
+    const { client, sent, warnings, receive } = connect();
+    const seen: string[] = [];
+    client.onNotification((method) => seen.push(method));
+    client.setServerRequestHandler(async (method) => seen.push(method));
+    const request = client.request("thread/start", {});
+    receive(envelope);
+    receive({ id: 1, result: "valid" });
+
+    await expect(request).resolves.toBe("valid");
+    expect(seen).toEqual([]);
+    expect(sent).toHaveLength(1);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).not.toContain("private-text");
+  });
+
   it("keeps reading after a listener throws", async () => {
     const { client, warnings, receive } = connect();
     const seen: string[] = [];
@@ -325,6 +356,105 @@ describe("Codex process owner", () => {
     await rejected;
     await expect(next).resolves.toBe("ok");
     expect(order).toEqual(["spawn", "lost", "spawn"]);
+  });
+
+  it("starts no child for a request made by an exit listener during close", async () => {
+    const child = new FakeChild();
+    const { codex, spawned } = owner([child, new FakeChild()]);
+    const reentrant: Promise<unknown>[] = [];
+    codex.onExit(() => {
+      const request = codex.request("thread/resume", { threadId: "a" });
+      reentrant.push(expect(request).rejects.toThrow("closed"), codex.close());
+    });
+    const request = codex.request("thread/start", {});
+    await child.answer("thread/start", 0);
+    await request;
+
+    await codex.close();
+
+    expect(reentrant).toHaveLength(2);
+    await Promise.all(reentrant);
+    expect(spawned).toHaveLength(1);
+    expect(child.signals).toEqual([undefined]);
+  });
+
+  it("shares one replacement with an exit listener that makes a request", async () => {
+    const children = [new FakeChild(), new FakeChild(), new FakeChild()] as const;
+    const { codex, spawned } = owner([...children]);
+    let fromListener: Promise<unknown> | undefined;
+    codex.onExit(() => {
+      fromListener ??= codex.request("thread/resume", { threadId: "a" });
+    });
+    const first = codex.request("turn/interrupt", { threadId: "a", turnId: "t" });
+    const rejected = expect(first).rejects.toThrow("code 1");
+    await until(() => children[0].received.length === 3);
+
+    // The output of the first child stays open.
+    children[0].emit("exit", 1, null);
+    const next = codex.request("thread/start", {});
+    await children[1].answer("thread/resume", "resumed");
+    await children[1].answer("thread/start", "started");
+
+    await rejected;
+    await expect(fromListener).resolves.toBe("resumed");
+    await expect(next).resolves.toBe("started");
+    expect(spawned).toHaveLength(2);
+  });
+
+  it("starts no child when an exit listener closes during a restart", async () => {
+    const child = new FakeChild();
+    const { codex, spawned } = owner([child, new FakeChild()]);
+    codex.onExit(() => void codex.close());
+    const first = codex.request("thread/start", {});
+    const rejected = expect(first).rejects.toThrow("code 1");
+    await until(() => child.received.length === 3);
+
+    child.emit("exit", 1, null);
+    await expect(codex.request("thread/start", {})).rejects.toThrow("closed");
+    await rejected;
+    expect(spawned).toHaveLength(1);
+  });
+
+  it("survives an error on the diagnostics pipe", async () => {
+    const child = new FakeChild();
+    const warnings: string[] = [];
+    const { codex } = owner([child], { warn: (text) => warnings.push(text) });
+    const request = codex.request("thread/start", {});
+    await until(() => child.received.length === 3);
+
+    child.stderr.destroy(new Error("private-text"));
+    await tick();
+    await child.answer("thread/start", "ok");
+
+    await expect(request).resolves.toBe("ok");
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).not.toContain("private-text");
+  });
+
+  it("keeps telling the other listeners after one throws", async () => {
+    const child = new FakeChild();
+    const warnings: string[] = [];
+    const { codex } = owner([child], { warn: (text) => warnings.push(text) });
+    const seen: string[] = [];
+    const fail = () => {
+      throw new Error("private-text");
+    };
+    codex.onNotification(fail);
+    codex.onNotification((method) => seen.push(method));
+    codex.onExit(fail);
+    codex.onExit(() => seen.push("exit"));
+    const request = codex.request("thread/start", {});
+    await child.answer("thread/start", 0);
+    await request;
+
+    child.send({ method: "turn/started" });
+    await tick();
+    child.exit(1);
+    await tick();
+
+    expect(seen).toEqual(["turn/started", "exit"]);
+    expect(warnings).toHaveLength(2);
+    expect(warnings.join()).not.toContain("private-text");
   });
 
   it("answers method not found while no handler is set", async () => {

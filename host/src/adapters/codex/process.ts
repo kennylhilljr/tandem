@@ -74,6 +74,7 @@ type Connection = {
 
 export class CodexProcess {
   readonly #options: CodexProcessOptions;
+  readonly #warn: Warn;
   readonly #listeners = new Set<NotificationListener>();
   readonly #exitListeners = new Set<(error: Error) => void>();
   #handler: ServerRequestHandler | undefined;
@@ -84,6 +85,7 @@ export class CodexProcess {
 
   constructor(options: CodexProcessOptions) {
     this.#options = options;
+    this.#warn = options.warn ?? ((message) => console.warn(message));
   }
 
   // Starts a child if none is running. A request that was pending when a child ended is not retried.
@@ -91,12 +93,7 @@ export class CodexProcess {
     method: M,
     params: ClientRequests[M]["params"],
   ): Promise<ClientRequests[M]["result"]> {
-    if (this.#closing) throw new Error("codex app-server is closed");
-    if (!this.#connection) {
-      this.#finishLast?.();
-      this.#connection = this.#start();
-    }
-    const connection = this.#connection;
+    const connection = this.#connect();
     await connection.ready;
     return (await connection.client.request(method, params)) as ClientRequests[M]["result"];
   }
@@ -117,12 +114,31 @@ export class CodexProcess {
   }
 
   close(): Promise<void> {
-    this.#closing ??= this.#stop();
+    if (!this.#closing) {
+      // Set before the teardown starts, because it runs exit listeners that may call back in.
+      let done!: (stopped: Promise<void>) => void;
+      this.#closing = new Promise((resolve) => (done = resolve));
+      done(this.#stop());
+    }
     return this.#closing;
   }
 
+  #connect(): Connection {
+    if (!this.#connection) this.#finishLastChild();
+    // Checked afterwards: an exit listener may have closed this, or already started a new child.
+    if (this.#closing) throw new Error("codex app-server is closed");
+    return (this.#connection ??= this.#start());
+  }
+
+  // Taken before it is called, so a request made by an exit listener does not run it again.
+  #finishLastChild(): void {
+    const finish = this.#finishLast;
+    this.#finishLast = undefined;
+    finish?.();
+  }
+
   async #stop(): Promise<void> {
-    this.#finishLast?.();
+    this.#finishLastChild();
     const connection = this.#connection;
     if (!connection) return;
     connection.client.close(new Error("codex app-server is closed"));
@@ -130,11 +146,12 @@ export class CodexProcess {
   }
 
   #start(): Connection {
-    const { spawn, env = process.env, isExecutable, warn } = this.#options;
+    const { spawn, env = process.env, isExecutable } = this.#options;
     const child = spawn(findCodex(env, isExecutable), ["app-server"]);
     // Unread diagnostics would fill the pipe and stall the child. They may hold chat content.
+    child.stderr?.on("error", () => this.#warn("Reading codex app-server diagnostics failed"));
     child.stderr?.resume();
-    const client = new RpcClient({ input: child.stdout, output: child.stdin }, { warn });
+    const client = new RpcClient({ input: child.stdout, output: child.stdin }, { warn: this.#warn });
 
     let gone = false;
     let killTimer: NodeJS.Timeout | undefined;
@@ -159,10 +176,10 @@ export class CodexProcess {
     client.onClose((error) => {
       if (this.#connection === connection) this.#connection = undefined;
       stop();
-      for (const listener of this.#exitListeners) listener(error);
+      this.#tell(this.#exitListeners, "exits", error);
     });
     client.onNotification((method, params) => {
-      for (const listener of this.#listeners) listener(method, params);
+      this.#tell(this.#listeners, "notifications", method, params);
     });
     client.setServerRequestHandler(async (method, params) => {
       if (!this.#handler) throw new RpcError(METHOD_NOT_FOUND, "method not handled");
@@ -187,6 +204,17 @@ export class CodexProcess {
 
     connection.ready = this.#handshake(client);
     return connection;
+  }
+
+  // One listener that throws must not keep the others from hearing, or escape into a stream event.
+  #tell<A extends unknown[]>(listeners: Set<(...args: A) => void>, what: string, ...args: A): void {
+    for (const listener of listeners) {
+      try {
+        listener(...args);
+      } catch {
+        this.#warn(`A listener for codex app-server ${what} failed`);
+      }
+    }
   }
 
   async #handshake(client: RpcClient): Promise<void> {
