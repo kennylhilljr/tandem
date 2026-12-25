@@ -1,0 +1,279 @@
+// TDM-SEC-001: provider keys are stored only in the Keychain, never in logs or error messages.
+// The search of the whole data folder belongs to the host entry point tests.
+import { inspect } from "node:util";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { KeychainError } from "../../src/keychain/keychain.js";
+import { createLogger } from "../../src/keychain/logger.js";
+import { ProviderKeys } from "../../src/keychain/provider-keys.js";
+import { createRedactor } from "../../src/keychain/redact.js";
+import { FakeAdapter } from "../fakes/fake-adapter.js";
+import { FakeKeychain } from "../fakes/fake-keychain.js";
+
+const MARKER = "sk-marker-key-0001";
+const SECOND = "sk-marker-key-0002";
+
+function setup() {
+  const keychain = new FakeKeychain();
+  const redactor = createRedactor();
+  const keys = new ProviderKeys(keychain, redactor);
+  return { keychain, redactor, keys, supply: keys.supplierFor("claude") };
+}
+
+async function failure(promise: Promise<unknown>): Promise<Error> {
+  const error = await promise.then(
+    () => undefined,
+    (reason: unknown) => reason,
+  );
+  if (!(error instanceof Error)) throw new Error("expected a rejection with an Error");
+  return error;
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe("ProviderKeys (TDM-SEC-001)", () => {
+  it("sets, replaces and removes a key", async () => {
+    const { keychain, keys, supply } = setup();
+    await expect(keys.has("claude")).resolves.toBe(false);
+    await expect(supply()).resolves.toBeUndefined();
+
+    await keys.set("claude", MARKER);
+    await expect(keys.has("claude")).resolves.toBe(true);
+    await expect(supply()).resolves.toBe(MARKER);
+
+    await keys.set("claude", SECOND);
+    await expect(supply()).resolves.toBe(SECOND);
+    expect(keychain.entries).toEqual(new Map([["claude", SECOND]]));
+
+    await keys.remove("claude");
+    await expect(keys.has("claude")).resolves.toBe(false);
+    await expect(supply()).resolves.toBeUndefined();
+    expect(keychain.entries.size).toBe(0);
+  });
+
+  it("keeps the providers apart", async () => {
+    const { keys, supply } = setup();
+    await keys.set("claude", MARKER);
+    await keys.set("codex", SECOND);
+    await keys.remove("claude");
+    await expect(supply()).resolves.toBeUndefined();
+    await expect(keys.supplierFor("codex")()).resolves.toBe(SECOND);
+  });
+
+  it("reads a stored key once, then supplies it from memory", async () => {
+    const { keychain, keys, supply } = setup();
+    keychain.entries.set("claude", MARKER);
+    await expect(keys.has("claude")).resolves.toBe(true);
+    await expect(supply()).resolves.toBe(MARKER);
+    expect(keychain.calls).toEqual([{ op: "get", provider: "claude" }]);
+  });
+
+  it("trims a stored key, so it is still hidden without the line break", async () => {
+    const { keychain, redactor, supply } = setup();
+    keychain.entries.set("claude", `${MARKER}\n`);
+    await expect(supply()).resolves.toBe(MARKER);
+    expect(redactor.redact(MARKER)).toBe("[redacted]");
+  });
+
+  it("supplies an adapter", async () => {
+    const { keys } = setup();
+    await keys.set("codex", MARKER);
+    const adapter = new FakeAdapter("codex", { keySupplier: keys.supplierFor("codex") });
+    const input = { cwd: "/work", message: "hi", shared: { mcpServers: [] } };
+    await adapter.start({ ...input, onApproval: async () => "deny" });
+    expect(adapter.calls).toMatchObject([{ op: "start", keySupplied: true }]);
+  });
+
+  it("does not show a loaded key when inspected or serialized", async () => {
+    const { keys, redactor } = setup();
+    await keys.set("claude", MARKER);
+    for (const value of [keys, redactor]) {
+      expect(inspect(value, { showHidden: true, depth: null })).not.toContain(MARKER);
+      expect(JSON.stringify(value)).not.toContain(MARKER);
+    }
+  });
+
+  it("trims a pasted key, and refuses one that is blank or has a space inside", async () => {
+    const { keychain, keys, supply } = setup();
+    await keys.set("claude", `  ${MARKER}\n`);
+    await expect(supply()).resolves.toBe(MARKER);
+
+    await expect(keys.set("claude", " \n")).rejects.toThrow(/blank/);
+    const error = await failure(keys.set("claude", `${SECOND} ${SECOND}`));
+    expect(error.message).toMatch(/space/);
+    expect(inspect(error)).not.toContain(SECOND);
+    expect(keychain.entries.get("claude")).toBe(MARKER);
+  });
+
+  it("reports an unreadable Keychain instead of 'no key'", async () => {
+    const { keychain, keys, supply } = setup();
+    keychain.fail("get", new KeychainError("locked"));
+    for (const attempt of [keys.has("claude"), supply()]) {
+      await expect(attempt).rejects.toMatchObject({
+        name: "ProviderKeyError",
+        provider: "claude",
+        operation: "read",
+        reason: "locked",
+        message: "Could not read the claude key: the Keychain is locked.",
+      });
+    }
+
+    keychain.recover();
+    await expect(keys.has("claude")).resolves.toBe(false);
+  });
+
+  it("leaves the key out of every failure, even one never seen before", async () => {
+    const { keychain, keys, supply } = setup();
+    const leaky = new Error(`bad entry ${MARKER}`, { cause: MARKER });
+    for (const op of ["get", "set", "remove"] as const) keychain.fail(op, leaky);
+
+    for (const attempt of [
+      () => keys.has("claude"),
+      () => supply(),
+      () => keys.set("claude", MARKER),
+      () => keys.remove("claude"),
+    ]) {
+      const error = await failure(attempt());
+      expect(error.message).toMatch(/^Could not \w+ the claude key: the Keychain failed\.$/);
+      expect(inspect(error, { showHidden: true, depth: null })).not.toContain(MARKER);
+    }
+  });
+
+  it("goes back to what the Keychain holds after a failed change", async () => {
+    const { keychain, keys, supply } = setup();
+    await keys.set("claude", MARKER);
+    keychain.fail("set", new KeychainError("denied"));
+    keychain.fail("remove", new KeychainError("denied"));
+
+    await expect(keys.set("claude", SECOND)).rejects.toThrow(/save the claude key.*refused/);
+    await expect(supply()).resolves.toBe(MARKER);
+    await expect(keys.remove("claude")).rejects.toThrow(/remove the claude key.*refused/);
+    await expect(supply()).resolves.toBe(MARKER);
+  });
+
+  it("does not bring back an old key when a slow read overlaps a removal", async () => {
+    const { keychain, keys, supply } = setup();
+    keychain.entries.set("claude", MARKER);
+    let finishRead!: () => void;
+    const readFinished = new Promise<void>((done) => {
+      finishRead = done;
+    });
+    vi.spyOn(keychain, "get").mockImplementationOnce(async () => {
+      await readFinished;
+      return MARKER;
+    });
+
+    const reading = supply();
+    const removing = keys.remove("claude");
+    await new Promise((done) => setImmediate(done));
+    finishRead();
+    await Promise.all([reading, removing]);
+
+    await expect(supply()).resolves.toBeUndefined();
+  });
+});
+
+describe("createRedactor (TDM-SEC-001)", () => {
+  it("replaces every known key, wherever it appears", () => {
+    const { redact } = createRedactor([MARKER, SECOND]);
+    expect(redact(`a ${MARKER} b ${SECOND}${MARKER} c`)).toBe(
+      "a [redacted] b [redacted][redacted] c",
+    );
+    expect(redact("nothing here")).toBe("nothing here");
+  });
+
+  it("changes nothing without a key, or with an empty one", () => {
+    expect(createRedactor().redact("plain")).toBe("plain");
+    expect(createRedactor([""]).redact("plain")).toBe("plain");
+  });
+
+  it("catches the JSON-escaped form, also when nested", () => {
+    const key = String.raw`k"e\y$&.*(`;
+    const { redact } = createRedactor([key]);
+    const once = JSON.stringify({ key });
+    expect(redact(key)).toBe("[redacted]");
+    expect(redact(once)).toBe('{"key":"[redacted]"}');
+    expect(redact(JSON.stringify({ once }))).toBe(String.raw`{"once":"{\"key\":\"[redacted]\"}"}`);
+  });
+
+  it("leaves no tail when one key starts with another", () => {
+    const { redact } = createRedactor([MARKER, `${MARKER}-longer`]);
+    expect(redact(`${MARKER}-longer`)).toBe("[redacted]");
+  });
+
+  it("keeps hiding replaced and removed keys", async () => {
+    const { keys, redactor } = setup();
+    await keys.set("claude", MARKER);
+    await keys.set("claude", SECOND);
+    await keys.remove("claude");
+    expect(redactor.redact(`${MARKER} ${SECOND}`)).toBe("[redacted] [redacted]");
+  });
+
+  it("knows a key as soon as it is read, and one whose save failed", async () => {
+    const { keychain, keys, redactor } = setup();
+    keychain.entries.set("claude", MARKER);
+    await keys.has("claude");
+    keychain.fail("set", new KeychainError("unavailable"));
+    await failure(keys.set("claude", SECOND));
+    expect(redactor.redact(`${MARKER} ${SECOND}`)).toBe("[redacted] [redacted]");
+  });
+});
+
+describe("createLogger (TDM-SEC-001)", () => {
+  function capture() {
+    const lines: string[] = [];
+    vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+      lines.push(String(chunk));
+      return true;
+    });
+    const stdout = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    return { lines, stdout };
+  }
+
+  it("writes each level to stderr only, without the key", () => {
+    const { lines, stdout } = capture();
+    const logger = createLogger(createRedactor([MARKER]));
+    logger.info(`one ${MARKER}`);
+    logger.warn(`two ${MARKER}`);
+    logger.error(`three ${MARKER}`);
+    expect(lines).toEqual([
+      "info: one [redacted]\n",
+      "warn: two [redacted]\n",
+      "error: three [redacted]\n",
+    ]);
+    expect(stdout).not.toHaveBeenCalled();
+  });
+
+  it("hides the key in error stacks, causes and properties", () => {
+    const { lines } = capture();
+    const logger = createLogger(createRedactor([MARKER]));
+    const cause = new Error(`cause ${MARKER}`);
+    const error = Object.assign(new Error(`outer ${MARKER}`, { cause }), { detail: MARKER });
+    logger.error("it failed", error);
+
+    const text = lines.join("");
+    expect(text).toContain("outer [redacted]");
+    expect(text).toContain("cause [redacted]");
+    expect(text).toContain("keychain.test.ts");
+    expect(text).not.toContain(MARKER);
+  });
+
+  it("does not cut a key in half inside a long property", () => {
+    const { lines } = capture();
+    const logger = createLogger(createRedactor([MARKER]));
+    // By default inspect stops a string at 10,000 characters.
+    const detail = "x".repeat(9_990) + MARKER;
+    logger.error("it failed", Object.assign(new Error("long"), { detail }));
+    expect(lines.join("")).not.toContain(MARKER.slice(0, 10));
+  });
+
+  it("hides a key that was added after the logger was made", async () => {
+    const { lines } = capture();
+    const { keys, redactor } = setup();
+    const logger = createLogger(redactor);
+    await keys.set("claude", MARKER);
+    logger.info(MARKER);
+    expect(lines).toEqual(["info: [redacted]\n"]);
+  });
+});
