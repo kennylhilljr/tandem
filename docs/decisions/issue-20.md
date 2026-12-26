@@ -8,4 +8,5 @@ Choices made while building `host/src/chat/staging.ts`.
 - Staging for a provider with no adapter is refused.
 - `whenRunning` is ignored when no turn is running and no approval is pending.
 - "Stop and move" holds the chat's queue until the target is saved, so a send, cancel or interrupt made meanwhile runs after it.
-- A plain interrupt holds the queue only until the stop is under way. The running turn keeps the chat busy after that.
+- A plain interrupt also holds the queue until the turn has stopped or the stop has failed.
+- A send made while a plain interrupt is stopping a turn is refused with `turn_running` at once, not queued.

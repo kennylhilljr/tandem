@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ApprovalRequest } from "../../src/adapters/events.js";
 import { Store } from "../../src/store/store.js";
 import type { ChatChanges } from "../../src/store/types.js";
-import { createGate, type Gate } from "../fakes/fake-adapter.js";
+import { createGate, FakeAdapter, type Gate } from "../fakes/fake-adapter.js";
 import { makeFolder, reaches, say, startHost, type Running } from "../host/harness.js";
 
 const request: ApprovalRequest = { requestId: "r1", kind: "command", command: "ls", cwd: "/work" };
@@ -13,8 +13,8 @@ let started: Running[];
 let running: Running;
 let chatId: string;
 
-function start(): Running {
-  const next = startHost(folder.data);
+function start(options: Parameters<typeof startHost>[1] = {}): Running {
+  const next = startHost(folder.data, options);
   started.push(next);
   return next;
 }
@@ -133,6 +133,21 @@ describe("staging a move in a chat with no turn", () => {
       expect(error).toMatchObject({ reason: "turn_running" });
     }
     expect((await detail()).chat.stagedProvider).toBe("codex");
+  });
+
+  it("TDM-TOG-003: staging the current provider cancels even when it has no adapter", async () => {
+    await stage();
+    await running.host.close();
+    running = start({
+      adapters: () => ({
+        adapters: new Map([["codex", new FakeAdapter("codex")]]),
+        shared: { mcpServers: [] },
+      }),
+    });
+
+    expect(
+      await running.call("chats.stageMove", { chatId, provider: "claude" }),
+    ).toMatchObject({ stagedProvider: null });
   });
 
   it("answers not_found for an unknown chat", async () => {
@@ -256,7 +271,7 @@ describe("staging a move while a turn runs", () => {
     expect(await stage()).toMatchObject({ stagedProvider: "codex" });
   });
 
-  it("keeps staging working while an interrupt waits on the provider", async () => {
+  it("holds stage, cancel and a second interrupt until an interrupt has ended", async () => {
     await runTurn();
     const stopping = createGate();
     const interrupt = running.fakes.claude.interrupt.bind(running.fakes.claude);
@@ -264,15 +279,22 @@ describe("staging a move while a turn runs", () => {
       await stopping.opened;
       await interrupt(ref);
     };
-    const interrupted = running.call("chats.interrupt", { chatId });
+    const settled: string[] = [];
+    const note = (name: string) => () => settled.push(name);
+    const first = running.call("chats.interrupt", { chatId }).then(note("interrupt"));
+    const staged = stage("after_turn").then(note("stage"));
+    const cancelled = cancel().then(note("cancel"));
+    const second = running.call("chats.interrupt", { chatId }).then(note("interrupt again"));
 
-    expect(await stage("after_turn")).toMatchObject({ stagedProvider: "codex" });
-    expect(await cancel()).toMatchObject({ stagedProvider: null });
+    // A send is refused at once, as the turn is still running.
     expect(await running.refused("chats.send", { chatId, text: "more" })).toMatchObject({
       reason: "turn_running",
     });
+    expect(settled).toEqual([]);
     stopping.open();
-    await interrupted;
+    await Promise.all([first, staged, cancelled, second]);
+
+    expect(settled).toEqual(["interrupt", "stage", "cancel", "interrupt again"]);
     await reaches(running, chatId, "idle");
   });
 
