@@ -1,0 +1,11 @@
+# Issue 15: agent host sidecar
+
+- The log is `host.log` in the folder the host uses for its store (`TANDEM_DATA_DIR`, or `~/Library/Application Support/Tandem`). At 1 MB it moves to `host.log.1`, so the two files stay within 2 MB.
+- A `TANDEM_NODE` that is not an executable file is passed over, and the search goes on.
+- The host is `ready` when it answers a `projects.list` request that the shell sends with the id `tandem-shell-ready`. The webview cannot use that id.
+- Restart delays start at half a second and double with each failure in the last minute. Any exit that the shell did not ask for counts, also with exit code 0. After the fifth the host stays stopped until the app is reopened.
+- The host runs in its own process group. The group is killed when the host exits, so that provider processes are not left behind. A process that starts a group of its own is out of reach.
+- Until the Keychain bridge is built, every Keychain request is answered `not_available`. The host then refuses requests that write text, with `keychain_failed`, as issue 14 describes.
+- A built app carries `host/dist`, `host/package.json` and the Claude Agent SDK package. It does not carry the SDK's native Claude Code program (about 340 MB, one per processor type), so Claude turns do not work in a built app yet. Packaging it is left to a later issue.
+- A development build leaves the resources out, so that `cargo test` works before the host is built.
+- The window shows only a failed host. It shows nothing while the host is starting or ready.
