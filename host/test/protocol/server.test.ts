@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { PassThrough } from "node:stream";
 import { Console } from "node:console";
-import type { HostApi as ExportedApi } from "@tandem/host/protocol";
+import type { ChatEvent, FailureReason, HostApi as ExportedApi } from "@tandem/host/protocol";
 import ts from "typescript";
 import { describe, expect, it, vi } from "vitest";
 import { claimStdout, HostError, MAX_LINE_BYTES, serve } from "../../src/protocol/server.js";
@@ -164,7 +164,7 @@ describe("protocol server errors", () => {
 
   it.each([
     ["an Error", new Error(`bad key ${KEY}`)],
-    ["a HostError", new HostError(`bad key ${KEY}`)],
+    ["a HostError", new HostError(`bad key ${KEY}` as FailureReason)],
   ])("TDM-SEC-001 keeps the text of %s from keys.set to itself", async (_name, error) => {
     const api = stubApi({
       "keys.set": () => {
@@ -180,10 +180,10 @@ describe("protocol server errors", () => {
     expect(written()).not.toContain(KEY);
   });
 
-  it("passes on the message of a HostError and of no other error", async () => {
+  it("answers a HostError with the protocol's own message and no other error's text", async () => {
     const { send, messages } = start(
       stubApi({
-        "chats.send": async () => Promise.reject(new HostError("a turn is running")),
+        "chats.send": async () => Promise.reject(new HostError("turn_running")),
         "chats.get": async () => Promise.reject(new Error("internal detail")),
       }),
     );
@@ -193,9 +193,39 @@ describe("protocol server errors", () => {
     await settled();
 
     expect(messages()).toEqual([
-      { kind: "response", id: 1, error: { code: "failed", message: "a turn is running" } },
+      {
+        kind: "response",
+        id: 1,
+        error: { code: "failed", reason: "turn_running", message: "a turn is running in this chat" },
+      },
       { kind: "response", id: 2, error: { code: "internal", message: "chats.get failed" } },
     ]);
+  });
+
+  it("never sends the text a HostError was given or changed to", async () => {
+    const text = "private chat text";
+    const { send, messages, written } = start(
+      stubApi({
+        "chats.send": async ({ text }) => {
+          throw new HostError(`Cannot send: ${text}` as FailureReason);
+        },
+        "chats.interrupt": async () => {
+          const error = new HostError("not_found");
+          error.message = text;
+          throw error;
+        },
+      }),
+    );
+
+    send(request(1, "chats.send", { chatId: "c1", text }));
+    send(request(2, "chats.interrupt", chat));
+    await settled();
+
+    expect(messages()).toMatchObject([
+      { id: 1, error: { code: "internal" } },
+      { id: 2, error: { code: "failed", reason: "not_found" } },
+    ]);
+    expect(written()).not.toContain(text);
   });
 
   it("answers a result that cannot be written as JSON with an error", async () => {
@@ -243,6 +273,56 @@ describe("protocol server pushes, Keychain and shutdown", () => {
     expect(messages()).toEqual([{ kind: "push", type: "chat_changed", chat: changed }]);
     expect(written().indexOf("\n")).toBe(written().length - 1);
   });
+
+  const stored = {
+    id: 1,
+    type: "message_done",
+    body: { messageId: "m1", text: "kept" },
+    raw: { marker: "raw-provider-payload" },
+  } as unknown as ChatEvent;
+  const { raw: _raw, ...shown } = stored as ChatEvent & { raw: unknown };
+
+  it("leaves the raw provider payload out of chats.get", async () => {
+    const detail = { chat: { id: "c1" }, segments: [], events: [stored, stored] };
+    const { send, messages, written } = start(stubApi({ "chats.get": async () => detail }));
+
+    send(request(1, "chats.get", chat));
+    await settled();
+
+    expect(messages()[0].result).toEqual({ ...detail, events: [shown, shown] });
+    expect(written()).not.toContain("raw-provider-payload");
+    expect(stored).toHaveProperty("raw");
+  });
+
+  it("leaves the raw provider payload out of an event_added push", () => {
+    const { server, messages, written } = start();
+
+    server.push({ type: "event_added", event: stored });
+
+    expect(messages()).toEqual([{ kind: "push", type: "event_added", event: shown }]);
+    expect(written()).not.toContain("raw-provider-payload");
+  });
+
+  it.each(["destroyed with an error", "destroyed", "ended"])(
+    "runs no request once the output is %s",
+    async (how) => {
+      const api = stubApi();
+      const { input, output, send, onShutdown } = start(api);
+      const add = request(1, "projects.add", VALID["projects.add"]);
+
+      if (how === "ended") output.end();
+      else output.destroy(how === "destroyed" ? undefined : new Error("broken"));
+      // Before the stream has reported it, and after.
+      send(add);
+      await settled();
+      send(add);
+      await settled();
+
+      expect(onShutdown).toHaveBeenCalledOnce();
+      expect(api["projects.add"]).not.toHaveBeenCalled();
+      expect(input.listenerCount("data")).toBe(0);
+    },
+  );
 
   it("matches Keychain replies to requests and never answers them", async () => {
     const { server, send, messages } = start();
@@ -297,6 +377,18 @@ describe("protocol server pushes, Keychain and shutdown", () => {
 });
 
 describe("protocol types", () => {
+  it("refuse params for methods that take none", () => {
+    // Never called: the type check in tools/ci.sh is what fails.
+    const misuse = (api: ExportedApi) => {
+      // @ts-expect-error a property is not allowed
+      void api["keys.status"]({ provider: "claude" });
+      // @ts-expect-error a string is not allowed
+      void api["projects.list"]("unexpected");
+      void api["projects.list"]({});
+    };
+    expect(misuse).toBeTypeOf("function");
+  });
+
   it("are exported with no runtime code", () => {
     const manifest = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8"));
     expect(manifest.name).toBe("@tandem/host");

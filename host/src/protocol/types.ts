@@ -30,7 +30,7 @@ export type ChatDetail = { chat: Chat; segments: Segment[]; events: ChatEvent[] 
 // What to do with a move that is staged while a turn runs (PRD-04).
 export type WhenRunning = "after_turn" | "stop_now";
 
-export type NoParams = Record<never, never>;
+export type NoParams = Record<string, never>;
 
 // Every method the UI can call. The keys are the method names on the wire.
 export interface HostApi {
@@ -83,11 +83,23 @@ export type ErrorCode =
   | "invalid_request"
   | "unknown_method"
   | "invalid_params"
-  // The host refused or could not do what was asked. The message is for the user.
+  // The host refused or could not do what was asked. `reason` says why.
   | "failed"
   | "internal";
 
-export type ProtocolError = { code: ErrorCode; message: string };
+// Every reason a request can fail that the user is told about. The server holds the text of each.
+export type FailureReason =
+  | "not_found"
+  | "not_a_repository"
+  | "turn_running"
+  | "approval_settled"
+  | "provider_failed"
+  | "keychain_failed";
+
+// The message is fixed text of the protocol. It never quotes the request.
+export type ProtocolError =
+  | { code: Exclude<ErrorCode, "failed">; message: string }
+  | { code: "failed"; reason: FailureReason; message: string };
 
 // `id` is null when the host could not read one from the line it is answering.
 export type ResponseMessage = { kind: "response" } & (

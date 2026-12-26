@@ -3,24 +3,39 @@
 import type { Readable, Writable } from "node:stream";
 import { Writable as WritableStream } from "node:stream";
 import type {
+  ChatEvent,
   ErrorCode,
+  FailureReason,
   HostApi,
   HostMethod,
   HostParams,
   HostToShellMessage,
   KeychainOperation,
+  ProtocolError,
   Push,
   RequestId,
 } from "./types.js";
 
 export const MAX_LINE_BYTES = 8 * 1024 * 1024;
 
-// Thrown by a HostApi implementation to show the user why a request failed. The message goes to the
-// UI, so it must never quote the request's params. Every other error is reported without its text.
+const FAILURES: Record<FailureReason, string> = {
+  not_found: "that item no longer exists",
+  not_a_repository: "that folder is not a git repository",
+  turn_running: "a turn is running in this chat",
+  approval_settled: "that approval request is already settled",
+  provider_failed: "the provider could not start",
+  keychain_failed: "the Keychain could not be used",
+};
+
+// Thrown by a HostApi implementation to tell the user why a request failed. Only the reason is used:
+// no text of any error reaches the UI, so none can carry the request's params.
 export class HostError extends Error {
-  constructor(message: string) {
-    super(message);
+  readonly reason: FailureReason;
+
+  constructor(reason: FailureReason) {
+    super(FAILURES[reason]);
     this.name = "HostError";
+    this.reason = reason;
   }
 }
 
@@ -99,8 +114,12 @@ export function serve({ api, input, output, onShutdown }: ServerOptions): Server
     if (output.writable) output.write(line);
   }
 
-  function fail(id: RequestId | null, code: ErrorCode, message: string): void {
-    write({ kind: "response", id, error: { code, message } });
+  function respond(id: RequestId | null, error: ProtocolError): void {
+    write({ kind: "response", id, error });
+  }
+
+  function fail(id: RequestId | null, code: Exclude<ErrorCode, "failed">, message: string): void {
+    respond(id, { code, message });
   }
 
   function take(piece: Buffer): void {
@@ -124,6 +143,10 @@ export function serve({ api, input, output, onShutdown }: ServerOptions): Server
   }
 
   function receive(line: string): void {
+    // A request whose response cannot be delivered must not run. A destroyed output says so here
+    // before it emits any event.
+    if (!output.writable) shutDown();
+    if (closed) return;
     let message: unknown;
     try {
       message = JSON.parse(line);
@@ -152,11 +175,12 @@ export function serve({ api, input, output, onShutdown }: ServerOptions): Server
     try {
       const call = api[method] as (params: unknown) => Promise<unknown>;
       const result = await call.call(api, params);
-      write({ kind: "response", id, result: result ?? null });
+      const shown = method === "chats.get" ? detailWithoutRaw(result) : result;
+      write({ kind: "response", id, result: shown ?? null });
     } catch (error) {
-      // No text from a failed keys.set, in case it quotes the key.
-      if (error instanceof HostError && method !== "keys.set") {
-        fail(id, "failed", error.message);
+      if (error instanceof HostError && Object.hasOwn(FAILURES, error.reason)) {
+        const { reason } = error;
+        respond(id, { code: "failed", reason, message: FAILURES[reason] });
       } else {
         fail(id, "internal", `${method} failed`);
       }
@@ -176,6 +200,8 @@ export function serve({ api, input, output, onShutdown }: ServerOptions): Server
   function shutDown(): void {
     if (closed) return;
     closed = true;
+    input.off("data", read);
+    input.pause();
     pieces = [];
     for (const { reject } of waiting.values()) reject(new Error("the shell is gone"));
     waiting.clear();
@@ -183,7 +209,7 @@ export function serve({ api, input, output, onShutdown }: ServerOptions): Server
     void new Promise((resolve) => resolve(onShutdown())).catch(() => {});
   }
 
-  input.on("data", (chunk: Buffer | string) => {
+  function read(chunk: Buffer | string): void {
     let rest = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
     for (let end = rest.indexOf(10); end >= 0; end = rest.indexOf(10)) {
       take(rest.subarray(0, end));
@@ -191,15 +217,21 @@ export function serve({ api, input, output, onShutdown }: ServerOptions): Server
       rest = rest.subarray(end + 1);
     }
     if (rest.length > 0) take(rest);
-  });
+  }
+
+  input.on("data", read);
   input.on("end", shutDown);
   input.on("close", shutDown);
   input.on("error", shutDown);
   output.on("error", shutDown);
+  output.on("close", shutDown);
+  output.on("finish", shutDown);
 
   return {
     push(push) {
-      write({ kind: "push", ...push });
+      const shown =
+        push.type === "event_added" ? { ...push, event: withoutRaw(push.event) } : push;
+      write({ kind: "push", ...shown });
     },
     keychain(operation) {
       if (closed) return Promise.reject(new Error("the shell is gone"));
@@ -230,6 +262,17 @@ export function claimStdout(stdout: Writable, stderr: Writable): Writable {
 export function serveStdio(api: HostApi, onShutdown: ServerOptions["onShutdown"]): Server {
   const output = claimStdout(process.stdout, process.stderr);
   return serve({ api, input: process.stdin, output, onShutdown });
+}
+
+// A stored event is assignable to ChatEvent, so the type alone does not keep `raw` in the host.
+function withoutRaw(event: ChatEvent): ChatEvent {
+  const { raw: _raw, ...shown } = event as ChatEvent & { raw?: unknown };
+  return shown as ChatEvent;
+}
+
+function detailWithoutRaw(detail: unknown): unknown {
+  if (!isObject(detail) || !Array.isArray(detail.events)) return detail;
+  return { ...detail, events: (detail.events as ChatEvent[]).map(withoutRaw) };
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
