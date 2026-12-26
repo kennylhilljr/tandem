@@ -11,11 +11,13 @@ vi.mock("@tauri-apps/api/event", () => ({ listen: shell.listen }));
 const failed = { state: "failed", message: "Node was not found." };
 
 describe("host status", () => {
-  let report: Listener;
+  let listeners: Listener[];
+  const report: Listener = (event) => listeners.forEach((listener) => listener(event));
 
   beforeEach(() => {
-    shell.listen.mockReset().mockImplementation(async (_name: string, listener: Listener) => {
-      report = listener;
+    listeners = [];
+    shell.listen.mockReset().mockImplementation(async (name: string, listener: Listener) => {
+      if (name === "host-status") listeners.push(listener);
       return () => {};
     });
     shell.invoke.mockReset().mockResolvedValue({ state: "starting" });

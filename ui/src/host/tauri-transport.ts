@@ -2,20 +2,33 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { Transport } from "./client";
+import type { ShellStatus } from "./shell-status";
 
 export function tauriTransport(): Transport {
   let listening: Promise<unknown> = Promise.resolve();
   // Goes up when the host stops or the client closes. A send still waiting then is dropped,
   // because its caller has already been told that it failed.
   let generation = 0;
+  // Whether the host is known to have run. Until then "starting" is the first start, not a restart.
+  let ran = false;
 
   return {
     listen(listeners) {
       const subscriptions = [
-        listen<unknown>("host-message", ({ payload }) => listeners.message(payload)),
-        listen<unknown>("host-status", ({ payload }) => {
-          if (payload === "stopped") generation += 1;
-          if (payload === "ready" || payload === "stopped") listeners.status(payload);
+        listen<string>("host-message", ({ payload }) => {
+          ran = true;
+          listeners.message(parse(payload));
+        }),
+        listen<ShellStatus>("host-status", ({ payload: { state } }) => {
+          if (state === "ready") {
+            ran = true;
+            listeners.status("ready");
+          } else if (state === "failed" || ran) {
+            // The host that had the open requests is gone, also when another one is starting.
+            ran = false;
+            generation += 1;
+            listeners.status("stopped");
+          }
         }),
       ];
       listening = Promise.all(subscriptions);
@@ -33,7 +46,16 @@ export function tauriTransport(): Transport {
       const queued = generation;
       await listening;
       if (queued !== generation) throw new Error("The request was dropped before it was sent.");
-      await invoke("host_send", { message });
+      await invoke("host_send", { line: JSON.stringify(message) });
     },
   };
+}
+
+// One line from the host. The client ignores what is not a message.
+function parse(line: string): unknown {
+  try {
+    return JSON.parse(line);
+  } catch {
+    return undefined;
+  }
 }

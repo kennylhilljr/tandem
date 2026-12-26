@@ -173,16 +173,52 @@ describe("Tauri transport", () => {
     const rejected = expect(old).rejects.toBeInstanceOf(HostStoppedError);
     await settle();
 
-    tauri.handlers.get("host-status")?.({ payload: "stopped" });
-    tauri.handlers.get("host-status")?.({ payload: "ready" });
+    tauri.handlers.get("host-status")?.({ payload: { state: "failed", message: "gone" } });
+    tauri.handlers.get("host-status")?.({ payload: { state: "ready" } });
     void client["chats.send"]({ chatId: "c", text: "new" });
     register();
     await settle();
 
     await rejected;
-    expect(tauri.invoke.mock.calls).toMatchObject([
-      ["host_send", { message: { params: { text: "new" } } }],
-    ]);
+    expect(tauri.invoke).toHaveBeenCalledTimes(1);
+    const [command, { line }] = tauri.invoke.mock.calls[0] as [string, { line: string }];
+    expect(command).toBe("host_send");
+    expect(JSON.parse(line)).toMatchObject({ params: { text: "new" } });
+  });
+
+  it("takes a restart as a stop, but not the first start", async () => {
+    tauri.listen.mockImplementation(async (name, handler) => {
+      tauri.handlers.set(name, handler);
+      return () => {};
+    });
+    const client = new HostClient(tauriTransport());
+    const statuses: HostStatus[] = [];
+    client.onStatus((status) => statuses.push(status));
+    const report = (state: string) => tauri.handlers.get("host-status")?.({ payload: { state } });
+
+    report("starting");
+    expect(statuses).toEqual([]);
+    report("ready");
+    const lost = expect(client["projects.list"]({})).rejects.toBeInstanceOf(HostStoppedError);
+    report("starting");
+    await lost;
+    report("ready");
+    expect(statuses).toEqual(["ready", "stopped", "ready"]);
+  });
+
+  it("knows from a message that a host it did not see start has run", async () => {
+    tauri.listen.mockImplementation(async (name, handler) => {
+      tauri.handlers.set(name, handler);
+      return () => {};
+    });
+    const client = new HostClient(tauriTransport());
+    const statuses: HostStatus[] = [];
+    client.onStatus((status) => statuses.push(status));
+
+    tauri.handlers.get("host-message")?.({ payload: '{"kind":"push"}' });
+    tauri.handlers.get("host-status")?.({ payload: { state: "starting" } });
+
+    expect(statuses).toEqual(["stopped"]);
   });
 
   it("listens before it sends, and uses host_send and the two events", async () => {
@@ -203,14 +239,15 @@ describe("Tauri transport", () => {
     await vi.waitFor(() => expect(tauri.invoke).toHaveBeenCalled());
 
     expect(order).toEqual(["host-message", "host-status", "host_send"]);
-    const [, { message }] = tauri.invoke.mock.calls[0] as [string, { message: RequestMessage }];
+    const [, { line }] = tauri.invoke.mock.calls[0] as [string, { line: string }];
+    const message = JSON.parse(line) as RequestMessage;
     expect(message).toMatchObject({ kind: "request", method: "projects.list", params: {} });
     tauri.handlers.get("host-message")?.({
-      payload: { kind: "response", id: message.id, result: [] },
+      payload: JSON.stringify({ kind: "response", id: message.id, result: [] }),
     });
     await expect(result).resolves.toEqual([]);
 
-    tauri.handlers.get("host-status")?.({ payload: "stopped" });
+    tauri.handlers.get("host-status")?.({ payload: { state: "failed", message: "gone" } });
     await expect(client["projects.list"]({})).rejects.toBeInstanceOf(HostStoppedError);
 
     client.close();

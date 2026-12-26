@@ -1,16 +1,16 @@
+// What the shell reports about the agent host's process, in `host-status` and from `host_status`.
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useState } from "react";
 
-// What the shell reports about the agent host.
-type HostStatus =
+export type ShellStatus =
   | { state: "starting" }
   | { state: "ready" }
   | { state: "failed"; message: string };
 
-// Tells the user why the agent host is not running.
-export function HostNotice() {
-  const [status, setStatus] = useState<HostStatus>();
+// Why the agent host cannot run, in words for the user. Undefined while it can.
+export function useHostFailure(): string | undefined {
+  const [status, setStatus] = useState<ShellStatus>();
 
   useEffect(() => {
     let done = false;
@@ -18,14 +18,14 @@ export function HostNotice() {
     let stop: (() => void) | undefined;
 
     async function watch() {
-      const unlisten = await listen<HostStatus>("host-status", ({ payload }) => {
+      const unlisten = await listen<ShellStatus>("host-status", ({ payload }) => {
         heard = true;
         setStatus(payload);
       });
       if (done) return unlisten();
       stop = unlisten;
       // The host may have failed before this window loaded.
-      const current = await invoke<HostStatus>("host_status");
+      const current = await invoke<ShellStatus>("host_status");
       if (!done && !heard) setStatus(current);
     }
 
@@ -37,5 +37,5 @@ export function HostNotice() {
     };
   }, []);
 
-  return status?.state === "failed" ? <p role="alert">{status.message}</p> : null;
+  return status?.state === "failed" ? status.message : undefined;
 }
