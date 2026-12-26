@@ -277,7 +277,7 @@ function checkMessage(message: string): void {
 }
 
 // The first line, cut by whole characters so that no surrogate pair is split.
-function titleOf(message: string): string {
+export function titleOf(message: string): string {
   const [line = ""] = message.trim().split(/\r\n|\r|\n/);
   return Array.from(line).slice(0, TITLE_LENGTH).join("").trimEnd();
 }

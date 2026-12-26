@@ -94,7 +94,9 @@ export type FailureReason =
   | "turn_running"
   | "approval_settled"
   | "provider_failed"
-  | "keychain_failed";
+  | "keychain_failed"
+  // The method belongs to a feature that is not built yet.
+  | "not_available";
 
 // The message is fixed text of the protocol. It never quotes the request.
 export type ProtocolError =
