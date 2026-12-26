@@ -8,3 +8,4 @@
 - `recover` adds only `turn_interrupted`. A request left open by a restart gets no `approval_resolved`, so a reader of the events treats it as closed by the interruption.
 - When a turn's stream fails, the service stops the provider before the chat returns to idle. If the provider refuses, the chat stays running and takes no new message until `interrupt` succeeds or the app restarts, because the provider may still be changing the worktree.
 - Only one interrupt call to the provider waits at a time, and a turn is not released while one does, even after the stream has ended. A late interrupt could otherwise stop the next turn on the same ref.
+- Once a turn starts closing, the service sends the provider no new interrupt. A late caller waits for the turn to finish instead.

@@ -55,6 +55,7 @@ export class TurnRunner {
   #unread = false;
   // The provider reported the end of the turn itself.
   #completed = false;
+  // The turn is closing or closed, so no new stop may be sent to the provider.
   #over = false;
   // The interrupt call now waiting on the provider.
   #stop: Promise<void> | undefined;
@@ -110,7 +111,9 @@ export class TurnRunner {
       }
     } finally {
       this.#release();
-      // An interrupt still on its way could reach the next turn on the same ref.
+      // An interrupt still on its way could reach the next turn on the same ref. Set first, so
+      // that none starts while this waits for the last one. Later callers wait for `done`.
+      this.#over = true;
       await this.#stop?.catch(() => {});
       this.#close();
       this.#markAccepted();
@@ -209,7 +212,9 @@ export class TurnRunner {
   // Every caller shares the call already waiting, so none overtakes another. A later caller tries
   // again. Rejects only while the provider may still be working.
   #stopProvider(ref: string): Promise<void> {
-    this.#stop ??= this.#options.adapter.interrupt(ref).then(
+    // Called inside `then`, so an adapter that throws at once is handled like one that rejects.
+    const call = () => this.#options.adapter.interrupt(ref);
+    this.#stop ??= Promise.resolve().then(call).then(
       () => {
         this.#stop = undefined;
         this.#markStopped();
@@ -258,7 +263,6 @@ export class TurnRunner {
   }
 
   #close(): void {
-    this.#over = true;
     try {
       this.#options.recorder.finish();
     } catch {

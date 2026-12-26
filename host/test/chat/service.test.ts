@@ -535,6 +535,74 @@ describe("approvals and interrupt", () => {
     },
   );
 
+  it("starts no further stop once the turn is closing, however late the interrupt", async () => {
+    const first = createGate();
+    const second = createGate();
+    const gate = createGate();
+    claude.script({ steps: [{ wait: gate }] });
+    let stops = 0;
+    claude.interrupt = async () => {
+      stops += 1;
+      await (stops === 1 ? first : second).opened;
+    };
+    const chat = await create();
+    const interrupts = [service.interrupt(chat.id)];
+    gate.open();
+    await expect.poll(() => types(chat.id)).toContain("turn_done");
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(status(chat.id)).toBe("running");
+
+    // One interrupt per microtask covers every gap between the first stop settling and the close.
+    first.open();
+    let late = 0;
+    for (let tick = 0; tick < 50 && status(chat.id) === "running"; tick += 1) {
+      interrupts.push(service.interrupt(chat.id));
+      late += 1;
+      await Promise.resolve();
+    }
+
+    expect(late).toBeGreaterThan(1);
+    expect(stops).toBe(1);
+    expect(status(chat.id)).toBe("idle");
+    await Promise.all(interrupts);
+  });
+
+  it("lets a turn go on asking for approval after an interrupt that throws at once", async () => {
+    const gate = createGate();
+    claude.script({ steps: [{ wait: gate }, { approval: command("r1") }] });
+    claude.interrupt = () => {
+      throw new Error("refused");
+    };
+    const approval = nextApproval();
+    const chat = await create();
+    await expect(service.interrupt(chat.id)).rejects.toThrow("refused");
+
+    expect(errors(chat.id)).toEqual(["could not stop: refused"]);
+    gate.open();
+    // Fails here, instead of waiting for ever, if the request was cancelled for the user.
+    await expect.poll(() => types(chat.id)).toContain("approval_requested");
+    await expect.poll(() => status(chat.id)).toBe("awaiting_approval");
+    decider.answer(await approval, "allow");
+    await service.settled(chat.id);
+    expect(decisions(chat.id)).toEqual(["allow"]);
+  });
+
+  it("records why a failed stream could not be stopped when the stop throws at once", async () => {
+    let refuse = true;
+    claude.start = brokenStream;
+    claude.interrupt = () => {
+      if (refuse) throw new Error("refused");
+      return Promise.resolve();
+    };
+    const chat = await create();
+    await expect.poll(() => errors(chat.id)).toEqual(["stream broke", "could not stop: refused"]);
+
+    expect(status(chat.id)).toBe("running");
+    refuse = false;
+    await service.interrupt(chat.id);
+    expect(status(chat.id)).toBe("idle");
+  });
+
   it("cancels a request still open when the turn ends", async () => {
     codex.start = async () => ({
       ref: "r",
