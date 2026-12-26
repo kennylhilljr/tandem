@@ -234,11 +234,13 @@ describe("createRedactor (TDM-SEC-001)", () => {
     ["ends with a double quote", 'sk-marker"'],
     ["ends with a backslash", "sk-marker\\"],
     ["ends with two backslashes", "sk-marker\\\\"],
+    ["ends with a code for a backslash", String.raw`sk-marker\u005c`],
+    ["ends with three backslashes", "sk-marker\\\\\\"],
   ])("replaces exactly the key in nested JSON when it %s", (_name, key) => {
     const { redact } = createRedactor([key]);
     const nest = (value: string, depth: number): string =>
       depth === 0 ? value : JSON.stringify({ value: nest(value, depth - 1) });
-    for (const depth of [0, 1, 2, 3]) {
+    for (const depth of [0, 1, 2, 3, 4, 5, 8]) {
       expect(redact(nest(key, depth))).toBe(nest("[redacted]", depth));
     }
     expect(redact(JSON.stringify(key))).toBe('"[redacted]"');
@@ -264,6 +266,25 @@ describe("createRedactor (TDM-SEC-001)", () => {
     const started = performance.now();
     expect(redact(text)).toBe(text);
     expect(performance.now() - started).toBeLessThan(1_000);
+  });
+
+  it.each([
+    ["one repeated character", `${"a".repeat(200)}b`, `${"a".repeat(200)}c`],
+    ["an ordinary key", `sk-${"Ab3_x-u9".repeat(20)}Q`, `sk-${"Ab3_x-u9".repeat(20)}R`],
+    ["escaped quotes", `${'"'.repeat(200)}b`, `${String.raw`\"`.repeat(200)}c`],
+    ["codes", `${"u".repeat(200)}b`, `${String.raw`\u0075`.repeat(200)}c`],
+    [
+      "a key that itself holds codes for backslashes",
+      `${String.raw`\u005c`.repeat(30)}b`,
+      `${String.raw`\u005c`.repeat(60)}c`,
+    ],
+  ])("stays fast when only the last character differs: %s", (_name, key, text) => {
+    const { redact } = createRedactor([key]);
+    const started = performance.now();
+    expect(redact(text)).toBe(text);
+    expect(performance.now() - started).toBeLessThan(1_000);
+    expect(redact(`<${key}>`)).toBe("<[redacted]>");
+    expect(redact(JSON.stringify({ key }))).toBe('{"key":"[redacted]"}');
   });
 
   it("keeps hiding replaced and removed keys", async () => {

@@ -26,41 +26,56 @@ function characterPattern(char: string): { literal: string; escaped: string } {
   };
 }
 
+// A run of backslashes in the key. Codes for a backslash that the key itself holds count as part of
+// the run, so that there is only one way to match them.
+const KEY_RUN = /^\\(?:\\|u005[cC]|x5[cC])*/;
+
 // Matches a run of backslashes in the key, which escaping can lengthen or write as codes.
-function backslashPattern(count: number, endsKey: boolean): string {
+function backslashPattern(run: string): string {
   const { escaped } = characterPattern("\\");
+  const count = run.match(/\\|u005c|x5c/gi)?.length ?? 0;
   // Each step takes one backslash or the code after one, so a long run is read only once.
-  const run = `(?:\\\\|(?<=\\\\)${escaped}){${count},}`;
-  if (!endsKey) return run;
-  // In nested JSON the backslashes that escape a quote after the key join the run. Leave those, so
-  // the JSON stays valid. Each level doubles the key's own and leaves 1, 3 or 7 for the quote.
-  const beforeQuote = [];
-  for (const level of [1, 2, 3]) {
-    for (let quoteLevel = 1; quoteLevel <= level; quoteLevel += 1) {
-      beforeQuote.push(`\\\\{${count * 2 ** level}}(?=\\\\{${2 ** quoteLevel - 1}}")`);
-    }
+  return `(?:\\\\|(?<=\\\\|${escaped})${escaped}){${count},}`;
+}
+
+// In nested JSON the backslashes that escape a quote after the key join the run that ends the key.
+// Returns how many of the run belong to the quote, given how many the key itself ends with. Each
+// level of nesting doubles the key's own, and leaves one less than a power of two for the quote. At
+// most one level fits any length.
+function quoteEscapeLength(keyCount: number, runLength: number): number {
+  for (let scale = 1; keyCount * scale <= runLength; scale *= 2) {
+    const rest = runLength - keyCount * scale;
+    if (rest < scale && Number.isInteger(Math.log2(rest + 1))) return rest;
   }
-  return `(?:${beforeQuote.join("|")}|${run})`;
+  return 0;
+}
+
+function trailingBackslashes(text: string): number {
+  return /(?<!\\)\\*$/.exec(text)?.[0].length ?? 0;
 }
 
 // Matches the key as it is and escaped by JSON or by Node's inspect, however deeply nested. Each
 // level of escaping only adds backslashes, so any extra ones are accepted.
 function patternFor(key: string): RegExp {
   // Runs of backslashes, and every other UTF-16 unit by itself.
-  const parts = key.match(/\\+|[^\\]/g) ?? [];
+  const parts: string[] = [];
+  for (let rest = key; rest !== ""; rest = rest.slice(parts.at(-1)?.length)) {
+    parts.push(KEY_RUN.exec(rest)?.[0] ?? rest.charAt(0));
+  }
   // A match that begins with backslashes begins at the first of them. This also keeps a long run
   // from being tried again at every position.
   const runStart = "(?<!\\\\)";
   const sources = parts.map((part, index) => {
     const start = index === 0 ? runStart : "";
     if (part.startsWith("\\")) {
-      return start + backslashPattern(part.length, index === parts.length - 1);
+      return start + backslashPattern(part);
     }
     const { literal, escaped } = characterPattern(part);
     // The run before this character already took its backslashes.
     if (parts[index - 1]?.startsWith("\\")) return `(?:${escaped}|${literal})`;
     // Backslashes before the key belong to it only if its first character is one that gets escaped.
-    const prefixed = index > 0 || /["'`/]/.test(part) ? `${start}\\\\*${literal}|` : "";
+    // At least one, because a second way to match a plain character doubles the work at each one.
+    const prefixed = index > 0 || /["'`/]/.test(part) ? `${start}\\\\+${literal}|` : "";
     // The code comes first: "\u0075" is one character, not an escaped "u" and four digits.
     return `(?:${start}\\\\+${escaped}|${prefixed}${literal})`;
   });
@@ -78,10 +93,16 @@ export function createRedactor(keys: Iterable<string> = []): Redactor {
   // Every match of every key, including matches that overlap, in order of their start.
   const findSpans = (text: string): { start: number; end: number }[] => {
     const spans = [];
-    for (const pattern of patterns.values()) {
+    for (const [key, pattern] of patterns) {
+      const keyCount = trailingBackslashes(key);
       pattern.lastIndex = 0;
       for (let match = pattern.exec(text); match; match = pattern.exec(text)) {
-        spans.push({ start: match.index, end: pattern.lastIndex });
+        let end = pattern.lastIndex;
+        const runLength = trailingBackslashes(match[0]);
+        // A key that does not end with a backslash owns none of those that follow it.
+        if (keyCount === 0) end -= runLength;
+        else if (text[end] === '"') end -= quoteEscapeLength(keyCount, runLength);
+        spans.push({ start: match.index, end });
         pattern.lastIndex = match.index + 1;
       }
     }
