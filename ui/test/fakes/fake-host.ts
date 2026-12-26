@@ -5,6 +5,7 @@ import type {
   HostApi,
   HostMethod,
   HostToShellMessage,
+  PendingApproval,
   Project,
   ProtocolError,
   Provider,
@@ -19,6 +20,7 @@ export class FakeHost implements Transport {
   readonly chats: Chat[] = [];
   readonly segments: Segment[] = [];
   readonly events: ChatEvent[] = [];
+  readonly approvals: PendingApproval[] = [];
   readonly calls: { method: HostMethod; params: unknown }[] = [];
   readonly keys: Record<Provider, boolean> = { claude: false, codex: false };
   readonly #listeners = new Set<TransportListeners>();
@@ -119,6 +121,12 @@ export class FakeHost implements Transport {
     return segment;
   }
 
+  // Changes a chat and pushes it, as the host does.
+  change(chatId: string, changes: Partial<Chat>): void {
+    const chat = Object.assign(this.#chat(chatId), changes);
+    this.deliver({ kind: "push", type: "chat_changed", chat: structuredClone(chat) });
+  }
+
   // Stores an event in the chat's last segment without pushing it.
   store(chatId: string, type: StoredEventType | (string & {}), body: unknown): ChatEvent {
     const last = this.segments.filter((segment) => segment.chatId === chatId).at(-1);
@@ -175,7 +183,8 @@ export class FakeHost implements Transport {
       Object.assign(this.#chat(chatId), { stagedProvider: provider }),
     "chats.cancelMove": async ({ chatId }) =>
       Object.assign(this.#chat(chatId), { stagedProvider: null }),
-    "approvals.pending": async () => [],
+    "approvals.pending": async ({ chatId }) =>
+      this.approvals.filter((approval) => approval.chatId === chatId),
     "approvals.answer": async () => null,
     "packets.get": async () => null,
     "keys.status": async () => this.keys,
