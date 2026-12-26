@@ -51,7 +51,13 @@ export class TurnRunner {
   readonly #slots = new Map<string, Slot>();
   #ref: string | undefined;
   #stopping = false;
+  // No more events are read, so an approval not yet recorded never will be.
+  #unread = false;
+  // The provider reported the end of the turn itself.
+  #completed = false;
   #over = false;
+  // The interrupt call now waiting on the provider.
+  #stop: Promise<void> | undefined;
   #markAccepted!: () => void;
   #markStopped!: () => void;
   // Resolves when the provider has taken an interrupt.
@@ -68,25 +74,12 @@ export class TurnRunner {
   }
 
   async interrupt(): Promise<void> {
-    const { adapter, recorder } = this.#options;
     this.#stopping = true;
     this.#cancelPending();
     for (const requestId of [...this.#open]) this.#answer(requestId, "cancel");
     // The provider cannot be stopped until it has accepted the turn.
     if (this.#ref === undefined) await this.accepted;
-    if (this.#ref !== undefined && !this.#over) {
-      try {
-        await adapter.interrupt(this.#ref);
-        this.#markStopped();
-      } catch (error) {
-        if (!this.#over) {
-          // The turn goes on, so it may ask for approval again.
-          this.#stopping = false;
-          recorder.record({ type: "error", body: { message: `could not stop: ${text(error)}` } });
-          throw error;
-        }
-      }
-    }
+    if (this.#ref !== undefined && !this.#over) await this.#stopProvider(this.#ref);
     await this.done;
   }
 
@@ -109,12 +102,16 @@ export class TurnRunner {
         this.#markAccepted();
         await this.#consume(turn.events);
       } catch (error) {
+        this.#release();
         this.#fail(error);
         this.#markAccepted();
         // Nothing reads the stream any more, so the provider must not go on working.
         await this.#cleanUp(turn.ref);
       }
     } finally {
+      this.#release();
+      // An interrupt still on its way could reach the next turn on the same ref.
+      await this.#stop?.catch(() => {});
       this.#close();
       this.#markAccepted();
     }
@@ -123,6 +120,7 @@ export class TurnRunner {
   async #consume(events: AsyncIterable<AgentEvent>): Promise<void> {
     for await (const event of events) {
       if (endsTurn(event)) {
+        this.#completed = true;
         // Answers go before the event that ends the turn.
         this.#cancelOpen();
         this.#options.recorder.record(event);
@@ -143,7 +141,7 @@ export class TurnRunner {
   async #approve(request: ApprovalRequest): Promise<ApprovalDecision> {
     const { decider, chatId, segmentId, adapter } = this.#options;
     const { requestId } = request;
-    if (this.#over) return "cancel";
+    if (this.#unread) return "cancel";
     await this.#slot(requestId).recorded;
     if (!this.#open.has(requestId)) return "cancel";
     let decision: ApprovalDecision = "cancel";
@@ -208,22 +206,45 @@ export class TurnRunner {
     for (const requestId of [...this.#open]) this.#answer(requestId, "cancel");
   }
 
-  // Returns once the provider has stopped. If it refuses, it may still be working, so the turn is
-  // held, and the chat stays busy, until a later interrupt succeeds or the app restarts.
+  // Every caller shares the call already waiting, so none overtakes another. A later caller tries
+  // again. Rejects only while the provider may still be working.
+  #stopProvider(ref: string): Promise<void> {
+    this.#stop ??= this.#options.adapter.interrupt(ref).then(
+      () => {
+        this.#stop = undefined;
+        this.#markStopped();
+      },
+      (error: unknown) => {
+        this.#stop = undefined;
+        if (this.#completed) return;
+        // The turn goes on, so it may ask for approval again.
+        this.#stopping = false;
+        try {
+          const message = `could not stop: ${text(error)}`;
+          this.#options.recorder.record({ type: "error", body: { message } });
+        } catch {
+          // The store cannot take the error either.
+        }
+        throw error;
+      },
+    );
+    return this.#stop;
+  }
+
+  // Returns once the provider has stopped. If it refuses, the turn is held, and the chat stays
+  // busy, until a later interrupt succeeds or the app restarts.
   async #cleanUp(ref: string): Promise<void> {
-    const { adapter, recorder } = this.#options;
     try {
-      await adapter.interrupt(ref);
-      return;
-    } catch (error) {
-      try {
-        const message = `could not stop: ${text(error)}`;
-        recorder.record({ type: "error", body: { message } });
-      } catch {
-        // The store cannot take the error either.
-      }
+      await this.#stopProvider(ref);
+    } catch {
+      await this.#stopped;
     }
-    await this.#stopped;
+  }
+
+  // Lets every approval callback return, so that a provider waiting on one can stop.
+  #release(): void {
+    this.#unread = true;
+    for (const slot of this.#slots.values()) slot.release();
   }
 
   // A failure to record stays with this chat: it must not reach the caller or another turn.
@@ -238,7 +259,6 @@ export class TurnRunner {
 
   #close(): void {
     this.#over = true;
-    for (const slot of this.#slots.values()) slot.release();
     try {
       this.#options.recorder.finish();
     } catch {

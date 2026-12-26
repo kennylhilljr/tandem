@@ -3,7 +3,12 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { devNull, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Provider, ProviderAdapter, Turn } from "../../src/adapters/contract.js";
+import type {
+  ApprovalDecision,
+  Provider,
+  ProviderAdapter,
+  Turn,
+} from "../../src/adapters/contract.js";
 import type { AgentEvent, ApprovalRequest } from "../../src/adapters/events.js";
 import { AskInChat } from "../../src/approvals/ask-in-chat.js";
 import { ChatService, type ChatUpdate } from "../../src/chat/service.js";
@@ -436,6 +441,99 @@ describe("approvals and interrupt", () => {
     await service.interrupt(chat.id);
     expect(status(chat.id)).toBe("idle");
   });
+
+  it("cancels a request that a failed stream never delivered, before stopping", async () => {
+    let answer: Promise<ApprovalDecision> | undefined;
+    claude.start = async (input) => ({
+      ref: "lost",
+      events: (async function* (): AsyncGenerator<AgentEvent> {
+        answer = input.onApproval(command("r1"));
+        throw new Error("stream broke");
+      })(),
+    });
+    // The provider cannot shut down until its approval callback has returned.
+    claude.interrupt = async () => {
+      await answer;
+    };
+    const chat = await create();
+    await expect.poll(() => status(chat.id)).toBe("idle");
+
+    await expect(answer).resolves.toBe("cancel");
+    expect(decider.pending(chat.id)).toEqual([]);
+    expect(types(chat.id)).toEqual(["user_message", "error"]);
+  });
+
+  it.each(["before", "after"])(
+    "shares one stop when the stream fails during an interrupt made %s acceptance",
+    async (when) => {
+      const accept = createGate();
+      const fail = createGate();
+      const stop = createGate();
+      let stops = 0;
+      claude.start = async () => {
+        await accept.opened;
+        return {
+          ref: "slow",
+          events: (async function* (): AsyncGenerator<AgentEvent> {
+            await fail.opened;
+            throw new Error("stream broke");
+          })(),
+        };
+      };
+      // Only the first call is slow, so a second one would overtake it.
+      claude.interrupt = async () => {
+        stops += 1;
+        if (stops === 1) await stop.opened;
+      };
+      const creating = create();
+      await expect.poll(() => updates.length).toBeGreaterThan(0);
+      const chatId = store.listChats(projectId)[0]!.id;
+      let interrupted: Promise<void>;
+      if (when === "before") {
+        interrupted = service.interrupt(chatId);
+        accept.open();
+        await creating;
+      } else {
+        accept.open();
+        await creating;
+        interrupted = service.interrupt(chatId);
+      }
+      fail.open();
+      await expect.poll(() => errors(chatId)).toEqual(["stream broke"]);
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(stops).toBe(1);
+      expect(status(chatId)).toBe("running");
+      await expect(service.send(chatId, "more")).rejects.toMatchObject({ code: "turn_running" });
+      stop.open();
+      await interrupted;
+      expect(status(chatId)).toBe("idle");
+    },
+  );
+
+  it.each(["succeeds", "is refused"])(
+    "stays busy after the turn ends until an outstanding stop %s",
+    async (outcome) => {
+      const stop = createGate();
+      const gate = createGate();
+      claude.script({ steps: [{ wait: gate }] });
+      claude.interrupt = async () => {
+        await stop.opened;
+        if (outcome === "is refused") throw new Error("too late");
+      };
+      const chat = await create();
+      const interrupted = service.interrupt(chat.id);
+      gate.open();
+      await expect.poll(() => types(chat.id)).toContain("turn_done");
+
+      expect(status(chat.id)).toBe("running");
+      await expect(service.send(chat.id, "more")).rejects.toMatchObject({ code: "turn_running" });
+      stop.open();
+      await interrupted;
+      expect(status(chat.id)).toBe("idle");
+      expect(errors(chat.id)).toEqual([]);
+    },
+  );
 
   it("cancels a request still open when the turn ends", async () => {
     codex.start = async () => ({
