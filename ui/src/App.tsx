@@ -3,6 +3,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ChatView, PROVIDER_NAMES } from "./chat/ChatView";
 import { Composer } from "./chat/Composer";
 import { HostClient } from "./host/client";
+import { useHostFailure } from "./host/shell-status";
 import { tauriTransport } from "./host/tauri-transport";
 import { ChatList } from "./list/ChatList";
 import { ProjectList } from "./list/ProjectList";
@@ -24,11 +25,12 @@ export function App({ client: given, toggle }: Props) {
     return () => created.close();
   }, [given]);
   const client = given ?? own;
+  const reason = useHostFailure();
 
   return (
     <div className="window">
       {client ? (
-        <Workspace client={client} toggle={toggle} />
+        <Workspace client={client} toggle={toggle} reason={reason} />
       ) : (
         <main>
           <h1 className="app-name">Tandem</h1>
@@ -42,8 +44,15 @@ export function App({ client: given, toggle }: Props) {
 type Open = { chatId: string } | { draft: number } | undefined;
 type View = { projectId?: string; open?: Open };
 
+type WorkspaceProps = {
+  client: HostClient;
+  toggle: ReactNode;
+  // Why the shell could not run the host, once it has given up.
+  reason: string | undefined;
+};
+
 // The project and chat list on the left, and the open chat.
-function Workspace({ client, toggle }: { client: HostClient; toggle: ReactNode }) {
+function Workspace({ client, toggle, reason }: WorkspaceProps) {
   // Undefined until the host has answered.
   const [projects, setProjects] = useState<Project[]>();
   // The chats of every project, by id.
@@ -155,9 +164,9 @@ function Workspace({ client, toggle }: { client: HostClient; toggle: ReactNode }
       </div>
       <main>
         <h1 className="app-name">Tandem</h1>
-        {stopped ? (
+        {stopped || reason !== undefined ? (
           <p className="notice problem" role="alert">
-            The agent host has stopped.
+            {reason ?? "The agent host has stopped."}
           </p>
         ) : failure !== undefined ? (
           <div className="notice problem" role="alert">
