@@ -160,6 +160,20 @@ describe("chat view", () => {
     expect(screen.getByRole("article").textContent).toContain("hello");
   });
 
+  it.each([
+    ["while composing", { isComposing: true }],
+    // WebKit ends the composition before this key, and marks it only with the key code.
+    ["that confirms a candidate in WebKit", { keyCode: 229 }],
+  ])("does not send on an input method's Enter %s", async (_, init) => {
+    const { host } = await open();
+    type("nihon");
+
+    await run(() => fireEvent.keyDown(field(), { key: "Enter", ...init }));
+
+    expect(sends(host)).toHaveLength(0);
+    expect(field().value).toBe("nihon");
+  });
+
   it("does not send a blank message", async () => {
     const { host } = await open();
     type("  ");

@@ -65,8 +65,10 @@ export function Composer({ running, toggle, onSend, onStop }: Props) {
             readOnly={sending}
             onChange={(event) => setText(event.target.value)}
             onKeyDown={(event) => {
-              // Enter also confirms text typed with an input method.
-              if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
+              if (event.key !== "Enter" || event.shiftKey) return;
+              // Enter also confirms text typed with an input method. WebKit ends the composition
+              // before that key, so only the key code 229 still marks it.
+              if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
               event.preventDefault();
               void send();
             }}
