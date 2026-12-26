@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
+use crate::keychain::{Bridge, KeyStore};
 use crate::relay::{self, FromHost};
 
 /// The size at which the log is moved aside. At most one older file is kept.
@@ -126,6 +127,7 @@ struct Shared {
     changed: Condvar,
     // Held while a status is set and reported, so that reports arrive in order.
     reporting: Mutex<()>,
+    keychain: Bridge,
     on_event: OnEvent,
 }
 
@@ -133,13 +135,15 @@ pub struct Sidecar(Arc<Shared>);
 
 impl Sidecar {
     /// Starts the host and supervises it on a thread. An `Err` spec is reported as a failure.
-    /// `on_event` must not call back into the sidecar.
+    /// The host's Keychain requests are answered from `store`. `on_event` must not call back into
+    /// the sidecar.
     pub fn start(
         spec: Result<Spec, String>,
         timing: Timing,
+        store: impl KeyStore,
         on_event: impl Fn(Event) + Send + Sync + 'static,
     ) -> Sidecar {
-        let shared = Arc::new(Shared::new(Box::new(on_event)));
+        let shared = Arc::new(Shared::new(store, Box::new(on_event)));
         let supervised = shared.clone();
         thread::spawn(move || {
             match spec {
@@ -177,7 +181,7 @@ impl Sidecar {
 }
 
 impl Shared {
-    fn new(on_event: OnEvent) -> Shared {
+    fn new(store: impl KeyStore, on_event: OnEvent) -> Shared {
         Shared {
             state: Mutex::new(State {
                 status: Status::Starting,
@@ -189,6 +193,7 @@ impl Shared {
             }),
             changed: Condvar::new(),
             reporting: Mutex::new(()),
+            keychain: Bridge::new(store),
             on_event,
         }
     }
@@ -213,19 +218,27 @@ impl Shared {
         (self.on_event)(Event::Status(status));
     }
 
-    fn receive(&self, run: u64, line: String) {
+    fn receive(self: &Arc<Self>, run: u64, line: String) {
         if self.lock().run != run {
             return;
         }
         match relay::from_host(&line) {
             FromHost::Webview => (self.on_event)(Event::Message(line)),
             FromHost::Ready => self.report(Some(run), Status::Ready),
-            FromHost::Keychain(reply) => {
-                if let Some(input) = &self.lock().input {
-                    // A host that has gone needs no reply. One that does not read loses it, and its
-                    // own time limit ends the wait.
-                    let _ = input.queue(reply, OWN_LIMIT);
-                }
+            FromHost::Keychain => {
+                let shared = self.clone();
+                self.keychain.ask(line, move |reply| {
+                    let state = shared.lock();
+                    // A host that has gone needs no reply. A later one uses the same ids, so it must
+                    // not get this one.
+                    if state.run != run {
+                        return;
+                    }
+                    if let Some(input) = &state.input {
+                        // A host that does not read loses it, and its own time limit ends the wait.
+                        let _ = input.queue(reply, OWN_LIMIT);
+                    }
+                });
             }
             FromHost::Drop => {}
         }
@@ -493,6 +506,8 @@ pub fn child_path(path: Option<&OsStr>, home: &Path) -> OsString {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keychain::fake::FakeKeyStore;
+    use crate::keychain::{Account, Failure};
 
     const READY: &str = r#"echo '{"kind":"response","id":"tandem-shell-ready","result":[]}'"#;
 
@@ -553,10 +568,14 @@ mod tests {
     }
 
     fn start(script: &str, timing: Timing) -> Run {
+        start_with(FakeKeyStore::default(), script, timing)
+    }
+
+    fn start_with(store: FakeKeyStore, script: &str, timing: Timing) -> Run {
         let folder = Folder::new();
         let spec = script_spec(script, &folder);
         let (sender, events) = mpsc::channel();
-        let sidecar = Sidecar::start(Ok(spec), timing, move |event| {
+        let sidecar = Sidecar::start(Ok(spec), timing, store, move |event| {
             let _ = sender.send(event);
         });
         Run {
@@ -673,7 +692,7 @@ mod tests {
         let run = start(
             &format!(
                 "read probe; \
-                 echo '{{\"kind\":\"keychain_request\",\"id\":\"keychain-1\",\"action\":\"get\"}}'; \
+                 echo '{{\"kind\":\"keychain_request\",\"id\":\"keychain-1\",\"action\":\"get\",\"provider\":\"claude\"}}'; \
                  read reply; echo \"$reply\" > \"$1/reply\"; \
                  echo 'a stray print'; echo '{{\"kind\":\"request\",\"id\":1}}'; \
                  echo '{{\"kind\":\"push\",\"n\":1}}'; {READY}; cat > \"$1/rest\""
@@ -682,7 +701,11 @@ mod tests {
         );
         assert_eq!(run.message(), r#"{"kind":"push","n":1}"#);
         run.wait_for(|status| *status == Status::Ready);
-        assert!(run.folder.read("reply").contains("not_available"));
+        let reply: serde_json::Value = serde_json::from_str(&run.folder.read("reply")).unwrap();
+        assert_eq!(
+            reply,
+            serde_json::json!({ "kind": "keychain_response", "id": "keychain-1", "ok": true })
+        );
 
         let forged = r#"{"kind":"keychain_response","id":"keychain-2","ok":true}"#;
         assert!(run.sidecar.send(forged).is_err());
@@ -693,6 +716,118 @@ mod tests {
             "{\"id\":2,\"kind\":\"request\"}\n"
         );
         assert!(run.events.try_iter().next().is_none());
+    }
+
+    // TDM-SEC-001: a key set, read or refused appears in no event for the webview and not in the log.
+    #[test]
+    fn keychain_keys_reach_neither_the_webview_nor_the_log() {
+        const MARKER: &str = "marker-key-5150";
+        for failure in [None, Some(Failure::Denied)] {
+            let store = FakeKeyStore {
+                failure,
+                ..FakeKeyStore::default()
+            };
+            let items = store.items.clone();
+            // Ends by itself, so that the shell writes to the log and reports a failure too.
+            let run = start_with(
+                store,
+                &format!(
+                    "echo started >&2; read probe; {READY}; \
+                     echo '{{\"kind\":\"keychain_request\",\"id\":\"keychain-1\",\"action\":\"set\",\"provider\":\"codex\",\"key\":\"{MARKER}\"}}'; \
+                     read reply; echo \"$reply\" > \"$1/set\"; \
+                     echo '{{\"kind\":\"keychain_request\",\"id\":\"keychain-2\",\"action\":\"get\",\"provider\":\"codex\"}}'; \
+                     read reply; echo \"$reply\" > \"$1/get\"; \
+                     echo '{{\"kind\":\"push\",\"n\":1}}'; exit 3"
+                ),
+                Timing {
+                    max_failures: 1,
+                    ..quick()
+                },
+            );
+            let mut seen = Vec::new();
+            loop {
+                match run.next() {
+                    Event::Message(line) => seen.push(line),
+                    Event::Status(status) => {
+                        seen.push(format!("{status:?}"));
+                        if matches!(status, Status::Failed { .. }) {
+                            break;
+                        }
+                    }
+                }
+            }
+            run.sidecar.shutdown();
+
+            // The key did pass through the shell.
+            let works = failure.is_none();
+            assert_eq!(items.lock().unwrap().contains_key(&Account::Codex), works);
+            assert_eq!(run.folder.read("get").contains(MARKER), works);
+            assert_eq!(run.folder.read("set").contains("denied"), !works);
+
+            assert!(seen.iter().any(|event| event.contains("push")));
+            assert!(!seen.concat().contains(MARKER), "{seen:?}");
+            let log = run.folder.read("data/host.log");
+            assert!(log.contains("started") && log.contains("exit status: 3"));
+            assert!(!log.contains(MARKER), "{log}");
+        }
+    }
+
+    #[test]
+    fn a_keychain_prompt_does_not_hold_up_the_relay() {
+        let (user, prompt) = mpsc::channel();
+        let store = FakeKeyStore {
+            prompt: Some(Arc::new(Mutex::new(prompt))),
+            ..FakeKeyStore::holding(Account::Claude, "a-key")
+        };
+        let run = start_with(
+            store,
+            &format!(
+                "read probe; \
+                 echo '{{\"kind\":\"keychain_request\",\"id\":\"keychain-1\",\"action\":\"get\",\"provider\":\"claude\"}}'; \
+                 echo '{{\"kind\":\"push\",\"n\":1}}'; {READY}; \
+                 read first; echo \"$first\" > \"$1/first\"; \
+                 read second; echo \"$second\" > \"$1/second\"; cat >/dev/null"
+            ),
+            quick(),
+        );
+        assert_eq!(run.message(), r#"{"kind":"push","n":1}"#);
+        run.wait_for(|status| *status == Status::Ready);
+        run.sidecar.send(r#"{"kind":"request","id":2}"#).unwrap();
+        eventually(|| run.folder.read("first").contains(r#""id":2"#));
+        assert_eq!(run.folder.read("second"), "");
+
+        user.send(()).unwrap();
+        eventually(|| run.folder.read("second").contains("a-key"));
+        run.sidecar.shutdown();
+    }
+
+    // TDM-SEC-001: each host counts its request ids from 1, so a late reply could be taken for the
+    // answer to another request.
+    #[test]
+    fn a_late_keychain_reply_does_not_reach_the_next_host() {
+        let (user, prompt) = mpsc::channel();
+        let store = FakeKeyStore {
+            prompt: Some(Arc::new(Mutex::new(prompt))),
+            ..FakeKeyStore::holding(Account::Claude, "a-key")
+        };
+        let run = start_with(
+            store,
+            &format!(
+                "ask() {{ echo '{{\"kind\":\"keychain_request\",\"id\":\"keychain-1\",\"action\":\"get\",\"provider\":\"'$1'\"}}'; }}; \
+                 read probe; \
+                 if [ ! -e \"$1/once\" ]; then : > \"$1/once\"; ask claude; exit 3; fi; \
+                 ask codex; {READY}; read reply; echo \"$reply\" > \"$1/reply\"; cat >/dev/null"
+            ),
+            quick(),
+        );
+        run.wait_for(|status| *status == Status::Ready);
+        user.send(()).unwrap();
+        user.send(()).unwrap();
+        eventually(|| run.folder.read("reply").ends_with('\n'));
+        let reply = run.folder.read("reply");
+        assert!(reply.contains(r#""ok":true"#), "{reply}");
+        assert!(!reply.contains("a-key"), "{reply}");
+        run.sidecar.shutdown();
     }
 
     #[test]
@@ -767,7 +902,7 @@ mod tests {
     #[test]
     fn a_host_started_while_quitting_sees_the_end_of_its_input() {
         let folder = Folder::new();
-        let shared = Arc::new(Shared::new(Box::new(|_| {})));
+        let shared = Arc::new(Shared::new(FakeKeyStore::default(), Box::new(|_| {})));
         shared.lock().stopping = true;
         let spec = script_spec("cat >/dev/null; echo clean > \"$1/end\"", &folder);
         let log = Arc::new(Mutex::new(Log::new(spec.log.clone(), LOG_LIMIT)));
@@ -857,9 +992,14 @@ mod tests {
     #[test]
     fn a_missing_program_is_reported() {
         let (sender, events) = mpsc::channel();
-        let sidecar = Sidecar::start(Err("Node was not found.".into()), quick(), move |event| {
-            let _ = sender.send(event);
-        });
+        let sidecar = Sidecar::start(
+            Err("Node was not found.".into()),
+            quick(),
+            FakeKeyStore::default(),
+            move |event| {
+                let _ = sender.send(event);
+            },
+        );
         let Ok(Event::Status(status)) = events.recv_timeout(Duration::from_secs(10)) else {
             panic!("no status");
         };

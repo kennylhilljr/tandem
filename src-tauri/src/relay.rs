@@ -14,8 +14,8 @@ pub enum FromHost {
     Webview,
     /// The answer to the shell's own readiness request.
     Ready,
-    /// A Keychain request, with the reply to write back to the host.
-    Keychain(String),
+    /// A request for the Keychain bridge. The line is not kept here, because it can hold a key.
+    Keychain,
     Drop,
 }
 
@@ -55,23 +55,9 @@ pub fn from_host(line: &str) -> FromHost {
     match kind.as_str() {
         "response" if id == READY_ID => FromHost::Ready,
         "response" | "push" => FromHost::Webview,
-        "keychain_request" => match id {
-            Value::String(id) => FromHost::Keychain(keychain_reply(&id)),
-            _ => FromHost::Drop,
-        },
+        "keychain_request" if id.is_string() => FromHost::Keychain,
         _ => FromHost::Drop,
     }
-}
-
-// The Keychain bridge is not built yet.
-fn keychain_reply(id: &str) -> String {
-    json!({
-        "kind": "keychain_response",
-        "id": id,
-        "ok": false,
-        "error": { "code": "not_available", "message": "the Keychain is not available yet" },
-    })
-    .to_string()
 }
 
 #[cfg(test)]
@@ -130,19 +116,18 @@ mod tests {
         }
     }
 
-    // TDM-SEC-001: a Keychain request, which can carry a key, is answered in the shell.
+    // TDM-SEC-001: a Keychain request, which can carry a key, goes to the bridge in the shell.
     #[test]
-    fn keychain_requests_are_answered_not_available() {
+    fn keychain_requests_stay_in_the_shell() {
         let line = r#"{"kind":"keychain_request","id":"keychain-3","action":"set","key":"marker"}"#;
-        let FromHost::Keychain(reply) = from_host(line) else {
-            panic!("not handled as a Keychain request");
-        };
-        assert!(!reply.contains("marker"));
-        let reply: Value = serde_json::from_str(&reply).unwrap();
-        assert_eq!(reply["kind"], "keychain_response");
-        assert_eq!(reply["id"], "keychain-3");
-        assert_eq!(reply["ok"], false);
-        assert_eq!(reply["error"]["code"], "not_available");
+        assert_eq!(from_host(line), FromHost::Keychain);
+        // Without a usable id there is nothing to reply to.
+        for line in [
+            r#"{"kind":"keychain_request","action":"get"}"#,
+            r#"{"kind":"keychain_request","id":3,"action":"get"}"#,
+        ] {
+            assert_eq!(from_host(line), FromHost::Drop, "{line:?}");
+        }
     }
 
     #[test]

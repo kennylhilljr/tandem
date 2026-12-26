@@ -1,3 +1,4 @@
+mod keychain;
 mod relay;
 mod sidecar;
 
@@ -6,6 +7,7 @@ use std::path::PathBuf;
 
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 
+use keychain::SystemKeychain;
 use sidecar::{Event, Sidecar, Spec, Status, Timing};
 
 /// Starts the Tandem window and the agent host, and blocks until the app quits.
@@ -13,13 +15,18 @@ pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
             let handle = app.handle().clone();
-            let host = Sidecar::start(spec(app.handle()), Timing::default(), move |event| {
-                // Fails only while the app is closing.
-                let _ = match event {
-                    Event::Message(line) => handle.emit("host-message", line),
-                    Event::Status(status) => handle.emit("host-status", status),
-                };
-            });
+            let host = Sidecar::start(
+                spec(app.handle()),
+                Timing::default(),
+                SystemKeychain,
+                move |event| {
+                    // Fails only while the app is closing.
+                    let _ = match event {
+                        Event::Message(line) => handle.emit("host-message", line),
+                        Event::Status(status) => handle.emit("host-status", status),
+                    };
+                },
+            );
             app.manage(host);
             Ok(())
         })
