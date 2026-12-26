@@ -10,3 +10,5 @@
 - A development build leaves the resources out, so that `cargo test` works before the host is built.
 - The window shows only a failed host. It shows nothing while the host is starting or ready.
 - `.cargo/config.toml` starts the C compiler and archiver through `tools/native` for the x86_64 macOS target, so a plain `cargo test` from the repository also links with an x86_64 Rust toolchain on Apple silicon. This replaces the statement in `docs/decisions.md` that the workaround covers `tools/ci.sh` only. `tools/ci.sh` keeps its own copy, which takes precedence there. Other targets are not affected.
+- Up to 16 MB of requests may wait for a host that is slow to read. After that `host_send` fails at once with "the agent host is busy". Keychain replies have 1 MB more, so requests cannot crowd them out. A reply that does not fit is dropped, and the host's own time limit ends its wait.
+- `starting` is reported once before the first start and again only after `ready`. Restarts before the host is ready do not repeat it, because the status has not changed.

@@ -8,6 +8,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
@@ -19,6 +20,11 @@ use crate::relay::{self, FromHost};
 
 /// The size at which the log is moved aside. At most one older file is kept.
 pub const LOG_LIMIT: u64 = 1024 * 1024;
+
+// How much may wait for a host that is slow to read, in bytes. The host refuses a line over 8 MB.
+const REQUEST_LIMIT: usize = 16 * 1024 * 1024;
+// Room on top of that for the shell's own lines, so that requests cannot crowd out Keychain replies.
+const OWN_LIMIT: usize = REQUEST_LIMIT + 1024 * 1024;
 
 const POLL: Duration = Duration::from_millis(20);
 // How long the last output of a stopped host is waited for.
@@ -70,10 +76,45 @@ pub enum Event {
 
 type OnEvent = Box<dyn Fn(Event) + Send + Sync>;
 
+/// Lines waiting to be written to one host. Dropping it closes the host's stdin.
+struct Input {
+    lines: Sender<String>,
+    // Bytes not yet written, the line being written included.
+    waiting: Arc<AtomicUsize>,
+}
+
+impl Input {
+    fn new() -> (Input, Receiver<String>, Arc<AtomicUsize>) {
+        let (lines, receiver) = mpsc::channel();
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let input = Input {
+            lines,
+            waiting: waiting.clone(),
+        };
+        (input, receiver, waiting)
+    }
+
+    // Never blocks. Called by one thread at a time, so the limit holds.
+    fn queue(&self, line: String, limit: usize) -> Result<(), &'static str> {
+        let size = line.len();
+        if size > limit {
+            return Err("the request is too large");
+        }
+        if self.waiting.load(Ordering::SeqCst) + size > limit {
+            return Err("the agent host is busy");
+        }
+        self.waiting.fetch_add(size, Ordering::SeqCst);
+        self.lines
+            .send(line)
+            .map_err(|_| "the agent host is not running")
+    }
+}
+
 struct State {
     status: Status,
-    // Lines for the running host. Dropping it closes the host's stdin.
-    input: Option<Sender<String>>,
+    // Whether any status was reported yet. Until then even an unchanged one is.
+    reported: bool,
+    input: Option<Input>,
     // Counts the starts, so that late output of an earlier host is dropped.
     run: u64,
     stopping: bool,
@@ -98,18 +139,7 @@ impl Sidecar {
         timing: Timing,
         on_event: impl Fn(Event) + Send + Sync + 'static,
     ) -> Sidecar {
-        let shared = Arc::new(Shared {
-            state: Mutex::new(State {
-                status: Status::Starting,
-                input: None,
-                run: 0,
-                stopping: false,
-                stopped: false,
-            }),
-            changed: Condvar::new(),
-            reporting: Mutex::new(()),
-            on_event: Box::new(on_event),
-        });
+        let shared = Arc::new(Shared::new(Box::new(on_event)));
         let supervised = shared.clone();
         thread::spawn(move || {
             match spec {
@@ -131,7 +161,7 @@ impl Sidecar {
         let line = relay::from_webview(line).ok_or("only a request can be sent to the host")?;
         let state = self.0.lock();
         let input = state.input.as_ref().ok_or("the agent host is not running")?;
-        input.send(line).map_err(|_| "the agent host is not running")
+        input.queue(line, REQUEST_LIMIT)
     }
 
     /// Closes the host's stdin, kills it if it does not exit in time, and waits until it is gone.
@@ -147,6 +177,22 @@ impl Sidecar {
 }
 
 impl Shared {
+    fn new(on_event: OnEvent) -> Shared {
+        Shared {
+            state: Mutex::new(State {
+                status: Status::Starting,
+                reported: false,
+                input: None,
+                run: 0,
+                stopping: false,
+                stopped: false,
+            }),
+            changed: Condvar::new(),
+            reporting: Mutex::new(()),
+            on_event,
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -157,9 +203,11 @@ impl Shared {
         {
             let mut state = self.lock();
             let stale = run.is_some_and(|run| run != state.run || state.input.is_none());
-            if stale || state.stopping || state.status == status {
+            let repeated = state.reported && state.status == status;
+            if stale || state.stopping || repeated {
                 return;
             }
+            state.reported = true;
             state.status = status.clone();
         }
         (self.on_event)(Event::Status(status));
@@ -174,8 +222,9 @@ impl Shared {
             FromHost::Ready => self.report(Some(run), Status::Ready),
             FromHost::Keychain(reply) => {
                 if let Some(input) = &self.lock().input {
-                    // A host that has just gone needs no reply.
-                    let _ = input.send(reply);
+                    // A host that has gone needs no reply. One that does not read loses it, and its
+                    // own time limit ends the wait.
+                    let _ = input.queue(reply, OWN_LIMIT);
                 }
             }
             FromHost::Drop => {}
@@ -249,13 +298,15 @@ fn run_once(
         .process_group(0)
         .spawn()?;
 
-    let (input, lines) = mpsc::channel();
-    let _ = input.send(relay::ready_request());
+    let (input, lines, waiting) = Input::new();
+    let _ = input.queue(relay::ready_request(), OWN_LIMIT);
     let run = {
         let mut state = shared.lock();
         state.run += 1;
-        // Dropped when quitting has begun, which closes stdin at once.
-        if !state.stopping {
+        if state.stopping {
+            // Quitting has begun, so stdin is closed at once.
+            drop(input);
+        } else {
             state.input = Some(input);
         }
         state.run
@@ -263,7 +314,7 @@ fn run_once(
 
     let (done, drained) = mpsc::channel::<()>();
     if let Some(stdin) = child.stdin.take() {
-        thread::spawn(move || write_lines(stdin, lines));
+        thread::spawn(move || write_lines(stdin, lines, &waiting));
     }
     if let Some(stdout) = child.stdout.take() {
         let (shared, done) = (shared.clone(), done.clone());
@@ -321,12 +372,14 @@ fn kill_group(leader: u32) {
         .status();
 }
 
-fn write_lines(mut stdin: impl Write, lines: Receiver<String>) {
+fn write_lines(mut stdin: impl Write, lines: Receiver<String>, waiting: &AtomicUsize) {
     for mut line in lines {
+        let size = line.len();
         line.push('\n');
         if stdin.write_all(line.as_bytes()).is_err() {
             return;
         }
+        waiting.fetch_sub(size, Ordering::SeqCst);
     }
 }
 
@@ -440,7 +493,6 @@ pub fn child_path(path: Option<&OsStr>, home: &Path) -> OsString {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     const READY: &str = r#"echo '{"kind":"response","id":"tandem-shell-ready","result":[]}'"#;
 
@@ -485,10 +537,9 @@ mod tests {
         folder: Folder,
     }
 
-    // Runs `script` with /bin/sh, in a folder that it finds as $1.
-    fn start(script: &str, timing: Timing) -> Run {
-        let folder = Folder::new();
-        let spec = Spec {
+    // Runs `script` with /bin/sh, which finds the folder as $1.
+    fn script_spec(script: &str, folder: &Folder) -> Spec {
+        Spec {
             program: "/bin/sh".into(),
             args: vec![
                 "-c".into(),
@@ -498,7 +549,12 @@ mod tests {
             ],
             path: "/usr/bin:/bin".into(),
             log: folder.0.join("data/host.log"),
-        };
+        }
+    }
+
+    fn start(script: &str, timing: Timing) -> Run {
+        let folder = Folder::new();
+        let spec = script_spec(script, &folder);
         let (sender, events) = mpsc::channel();
         let sidecar = Sidecar::start(Ok(spec), timing, move |event| {
             let _ = sender.send(event);
@@ -571,6 +627,26 @@ mod tests {
         assert_eq!(run.sidecar.status(), Status::Ready);
         assert!(run.folder.read("probe").contains("projects.list"));
         run.sidecar.shutdown();
+    }
+
+    #[test]
+    fn reports_starting_first_and_once() {
+        let slow = start(&format!("read probe; {READY}; cat >/dev/null"), quick());
+        let Event::Status(first) = slow.next() else {
+            panic!("no status");
+        };
+        assert_eq!(first, Status::Starting);
+        slow.sidecar.shutdown();
+
+        let failing = start("exit 1", quick());
+        let seen = std::cell::RefCell::new(Vec::new());
+        failing.wait_for(|status| {
+            seen.borrow_mut().push(status.clone());
+            matches!(status, Status::Failed { .. })
+        });
+        assert_eq!(seen.borrow().len(), 2);
+        assert_eq!(seen.borrow()[0], Status::Starting);
+        failing.sidecar.shutdown();
     }
 
     #[test]
@@ -685,6 +761,53 @@ mod tests {
         run.sidecar.shutdown();
         assert!(began.elapsed() < Duration::from_secs(10));
         assert_eq!(run.folder.read("end"), "clean\n");
+    }
+
+    // Quitting can begin after the last check and before the new host is known to the shell.
+    #[test]
+    fn a_host_started_while_quitting_sees_the_end_of_its_input() {
+        let folder = Folder::new();
+        let shared = Arc::new(Shared::new(Box::new(|_| {})));
+        shared.lock().stopping = true;
+        let spec = script_spec("cat >/dev/null; echo clean > \"$1/end\"", &folder);
+        let log = Arc::new(Mutex::new(Log::new(spec.log.clone(), LOG_LIMIT)));
+        let timing = Timing {
+            grace: Duration::from_secs(5),
+            ..quick()
+        };
+        let ended = run_once(&shared, &spec, &timing, &log).unwrap();
+        assert!(ended.success(), "{ended}");
+        assert_eq!(folder.read("end"), "clean\n");
+    }
+
+    #[test]
+    fn refuses_requests_when_the_host_stops_reading() {
+        let run = start(&format!("read probe; {READY}; sleep 60"), quick());
+        run.wait_for(|status| *status == Status::Ready);
+        let text = "x".repeat(1024 * 1024);
+        let line = format!(r#"{{"kind":"request","id":1,"text":"{text}"}}"#);
+        let refused = (0..40).find_map(|_| run.sidecar.send(&line).err());
+        assert_eq!(refused, Some("the agent host is busy"));
+        let began = Instant::now();
+        run.sidecar.shutdown();
+        assert!(began.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn waiting_requests_leave_bounded_room_for_replies() {
+        let (input, lines, waiting) = Input::new();
+        assert_eq!(input.queue("12345".into(), 4), Err("the request is too large"));
+        assert_eq!(input.queue("1234".into(), 4), Ok(()));
+        assert_eq!(input.queue("5".into(), 4), Err("the agent host is busy"));
+        assert_eq!(input.queue("56".into(), 6), Ok(()));
+        assert_eq!(input.queue("7".into(), 6), Err("the agent host is busy"));
+
+        // What was written makes room again.
+        drop(input);
+        let mut written = Vec::new();
+        write_lines(&mut written, lines, &waiting);
+        assert_eq!(written, b"1234\n56\n");
+        assert_eq!(waiting.load(Ordering::SeqCst), 0);
     }
 
     #[test]
