@@ -377,6 +377,40 @@ describe("provider toggle", () => {
     expect(position()).toBe("claude");
   });
 
+  it.each(["one at a time", "all at once"])(
+    "does not ask about a new turn when the answer is for one that ended, with updates %s",
+    async (delivery) => {
+      const { host, chatId } = await open();
+      host.chats[0]!.status = "running";
+      host.hold();
+      await flip("codex");
+
+      const updates = (["running", "idle", "running"] as const).map(
+        (status) => () => host.change(chatId, { status }),
+      );
+      if (delivery === "all at once") await run(() => updates.forEach((update) => update()));
+      else for (const update of updates) await run(update);
+      await run(() => host.release());
+
+      expect(prompt()).toBeNull();
+      expect(position()).toBe("claude");
+      expect(changes(host)).toHaveLength(1);
+    },
+  );
+
+  it("closes an open prompt when one turn ends and the next starts at once", async () => {
+    const { host, chatId } = await open("running");
+    await flip("codex");
+
+    await run(() => {
+      host.change(chatId, { status: "idle" });
+      host.change(chatId, { status: "running" });
+    });
+
+    expect(prompt()).toBeNull();
+    expect(changes(host)).toEqual([]);
+  });
+
   it.each([
     ["chats.stageMove", null],
     ["chats.cancelMove", "codex"],

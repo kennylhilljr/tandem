@@ -12,3 +12,4 @@ Choices made while building the toggle in `ui/src/chat`.
 - A staged move cannot be carried out yet, so sending with one staged shows the host's "that is not available yet".
 - The new chat's toggle is disabled while its first message is sent, and enabled again if that fails.
 - The prompt closes on any later word from the host that no turn is under way, even if the window never saw the turn run.
+- A `choice_required` answer is dropped if a turn has ended since the move was asked for, even when another turn is already running.

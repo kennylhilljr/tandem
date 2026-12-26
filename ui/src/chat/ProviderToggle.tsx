@@ -1,12 +1,14 @@
 // The Claude and Codex toggle in the composer (PRD-03, toggle behavior).
-import type { Chat, Provider, WhenRunning } from "@tandem/host/protocol";
-import { useId, useRef, useState } from "react";
+import type { Chat, ChatStatus, Provider, WhenRunning } from "@tandem/host/protocol";
+import { useEffect, useId, useRef, useState } from "react";
 import { HostCallError, type HostClient } from "../host/client";
 import { PROVIDER_NAMES } from "./ChatView";
 import { MoveChoice } from "./MoveChoice";
 import { togglePosition } from "./toggle-position";
 
 const PROVIDERS: readonly Provider[] = ["claude", "codex"];
+
+const isLive = (status: ChatStatus) => status === "running" || status === "awaiting_approval";
 
 type ToggleProps = {
   position: Provider;
@@ -48,10 +50,27 @@ export function ChatProviderToggle({ client, chat }: ChatToggleProps) {
   // The provider asked about while the user chooses when to move, and the chat as it then was.
   const [asking, setAsking] = useState<{ provider: Provider; seen: Chat }>();
   const [failure, setFailure] = useState<string>();
-  const live = chat.status === "running" || chat.status === "awaiting_approval";
+  const live = isLive(chat.status);
   // Any later word from the host that no turn is under way leaves nothing to choose. This holds
   // even if the window never saw that turn run.
   if (asking && asking.seen !== chat && !live) setAsking(undefined);
+  // How many turns have ended. It is counted from every update, as one render can cover the end of
+  // a turn and the start of the next.
+  const ended = useRef(0);
+  const lastLive = useRef(live);
+  useEffect(
+    () =>
+      client.subscribe((push) => {
+        if (push.type !== "chat_changed" || push.chat.id !== chat.id) return;
+        const now = isLive(push.chat.status);
+        if (lastLive.current && !now) {
+          ended.current += 1;
+          setAsking(undefined);
+        }
+        lastLive.current = now;
+      }),
+    [client, chat.id],
+  );
   // One request at a time, as the position does not move until the host answers.
   const busy = useRef(false);
   const container = useRef<HTMLDivElement>(null);
@@ -65,6 +84,7 @@ export function ChatProviderToggle({ client, chat }: ChatToggleProps) {
     if (busy.current) return;
     busy.current = true;
     setFailure(undefined);
+    const before = ended.current;
     try {
       const chatId = chat.id;
       if (provider === chat.currentProvider) await client["chats.cancelMove"]({ chatId });
@@ -80,7 +100,7 @@ export function ChatProviderToggle({ client, chat }: ChatToggleProps) {
         !whenRunning && error instanceof HostCallError && error.reason === "choice_required";
       if (!choose) {
         setFailure(`Not moved: ${error instanceof Error ? error.message : String(error)}`);
-      } else {
+      } else if (ended.current === before) {
         // The chat as it was when asked, so an end of turn that beat this answer closes it too.
         setAsking({ provider, seen: chat });
       }
