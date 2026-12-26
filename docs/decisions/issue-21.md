@@ -10,3 +10,5 @@ Choices made while building the toggle in `ui/src/chat`.
 - If the first message of a new chat fails and the user then picks the other provider, a new chat is made. The empty one stays in the list.
 - A new chat keeps the provider it was made with in view, and the project remembers it from the moment the chat is made.
 - A staged move cannot be carried out yet, so sending with one staged shows the host's "that is not available yet".
+- The new chat's toggle is disabled while its first message is sent, and enabled again if that fails.
+- The prompt closes on any later word from the host that no turn is under way, even if the window never saw the turn run.

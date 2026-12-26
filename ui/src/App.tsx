@@ -234,6 +234,8 @@ function NewChat({ client, project, onCreated, onSent }: NewChatProps) {
   const created = useRef<Chat>(undefined);
   const [picked, setPicked] = useState<Provider>();
   const provider = togglePosition({ picked, remembered: project.defaultProvider });
+  // The provider cannot change while the first message is on its way.
+  const [sending, setSending] = useState(false);
 
   return (
     <section className="chat" aria-label="New chat">
@@ -244,17 +246,24 @@ function NewChat({ client, project, onCreated, onSent }: NewChatProps) {
       <div className="transcript" />
       <Composer
         running={false}
-        toggle={<ProviderToggle position={provider} onPick={setPicked} />}
+        toggle={
+          <ProviderToggle position={provider} disabled={sending} onPick={setPicked} />
+        }
         onSend={async (text) => {
-          // A chat made for the other provider is left behind: it has no messages to move.
-          if (created.current?.currentProvider !== provider) {
-            created.current = await client["chats.create"]({ projectId: project.id, provider });
-            onCreated(created.current);
+          setSending(true);
+          try {
+            // A chat made for the other provider is left behind: it has no messages to move.
+            if (created.current?.currentProvider !== provider) {
+              created.current = await client["chats.create"]({ projectId: project.id, provider });
+              onCreated(created.current);
+            }
+            setPicked(provider);
+            const { id } = created.current;
+            await client["chats.send"]({ chatId: id, text });
+            onSent(id);
+          } finally {
+            setSending(false);
           }
-          setPicked(provider);
-          const { id } = created.current;
-          await client["chats.send"]({ chatId: id, text });
-          onSent(id);
         }}
         // Stop is not offered before there is a turn.
         onStop={async () => {}}

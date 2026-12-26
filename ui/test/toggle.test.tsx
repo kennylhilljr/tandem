@@ -164,6 +164,41 @@ describe("provider toggle", () => {
     expect(created(host)).toEqual(["claude", "codex"]);
   });
 
+  it("TDM-TOG-001 holds the new chat's toggle while the first message is sent", async () => {
+    const host = new FakeHost();
+    await addProject(host, "one");
+    await show(host);
+    await newChat();
+    host.fail("chats.send", {
+      code: "failed",
+      reason: "provider_failed",
+      message: "the provider could not start",
+    });
+    // Unlike `fireEvent.click`, `click()` leaves a disabled control alone, as a user's click does.
+    const held = () => [radio("claude").disabled, radio("codex").disabled];
+
+    host.hold();
+    await send("hello");
+    // While the chat is being made.
+    expect(held()).toEqual([true, true]);
+    await run(() => radio("codex").click());
+    expect(position()).toBe("claude");
+
+    // While the message is being sent.
+    await run(() => {
+      host.release();
+      host.hold();
+    });
+    expect(changes(host).at(-1)?.method).toBe("chats.send");
+    expect(held()).toEqual([true, true]);
+    await run(() => radio("codex").click());
+    expect(position()).toBe("claude");
+
+    await run(() => host.release());
+    expect(held()).toEqual([false, false]);
+    expect(created(host)).toEqual(["claude"]);
+  });
+
   it("TDM-TOG-002 follows the open chat and changes nothing", async () => {
     const host = new FakeHost();
     await addProject(host, "one");
@@ -313,6 +348,19 @@ describe("provider toggle", () => {
       params: { chatId, provider: "codex", whenRunning: "after_turn" },
     });
     expect(position()).toBe("codex");
+  });
+
+  it("closes that prompt when the turn ends without the window having seen it run", async () => {
+    const { host, chatId } = await open();
+    host.chats[0]!.status = "running";
+    await flip("codex");
+    expect(prompt()).not.toBeNull();
+
+    await run(() => host.change(chatId, { status: "idle" }));
+
+    expect(prompt()).toBeNull();
+    expect(position()).toBe("claude");
+    expect(changes(host)).toHaveLength(1);
   });
 
   it("does not ask when the turn ended before the host's answer arrived", async () => {
