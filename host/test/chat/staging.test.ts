@@ -271,7 +271,7 @@ describe("staging a move while a turn runs", () => {
     expect(await stage()).toMatchObject({ stagedProvider: "codex" });
   });
 
-  it("holds stage, cancel and a second interrupt until an interrupt has ended", async () => {
+  it("holds stage, cancel, send and a second interrupt until an interrupt has ended", async () => {
     await runTurn();
     const stopping = createGate();
     const interrupt = running.fakes.claude.interrupt.bind(running.fakes.claude);
@@ -286,16 +286,23 @@ describe("staging a move while a turn runs", () => {
     const cancelled = cancel().then(note("cancel"));
     const second = running.call("chats.interrupt", { chatId }).then(note("interrupt again"));
 
-    // A send is refused at once, as the turn is still running.
-    expect(await running.refused("chats.send", { chatId, text: "more" })).toMatchObject({
-      reason: "turn_running",
-    });
+    const sent = send("more").then(note("send"));
+    // Answered after the requests above have been read.
+    await detail();
     expect(settled).toEqual([]);
+    expect(ops()).toEqual(["start"]);
     stopping.open();
-    await Promise.all([first, staged, cancelled, second]);
+    await Promise.all([first, staged, cancelled, second, sent]);
 
-    expect(settled).toEqual(["interrupt", "stage", "cancel", "interrupt again"]);
-    await reaches(running, chatId, "idle");
+    expect(settled).toEqual(["interrupt", "stage", "cancel", "interrupt again", "send"]);
+    const { events } = await reaches(running, chatId, "idle");
+    expect(events.map((event) => event.type)).toEqual([
+      "user_message",
+      "turn_done",
+      "user_message",
+      "turn_done",
+    ]);
+    expect(ops()).toEqual(["start", "interrupt", "send"]);
   });
 
   it("holds a send and a cancel until a stop has ended, without blocking approvals", async () => {

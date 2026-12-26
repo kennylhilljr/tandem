@@ -53,8 +53,6 @@ export class ChatService {
   readonly #shared: SharedContext;
   readonly #turns = new Map<string, TurnRunner>();
   readonly #queue = new ChatQueue();
-  // Chats with a plain interrupt under way.
-  readonly #interrupting = new Set<string>();
   readonly #listeners = new Set<(update: ChatUpdate) => void>();
   readonly #outbox: ChatUpdate[] = [];
   #publishing = false;
@@ -126,10 +124,6 @@ export class ChatService {
 
   // Resolves once the provider has accepted or refused the turn, which then runs on.
   async send(chatId: string, message: string): Promise<Chat> {
-    // A turn that is being stopped is still running, so the send is refused now, not queued.
-    if (this.#interrupting.has(chatId) && this.#turns.has(chatId)) {
-      throw new ChatError("turn_running", "a turn is already running in this chat");
-    }
     // The queue is left as soon as the turn has started, so that it can be stopped.
     const turn = await this.#queue.run(chatId, () => this.#send(chatId, message));
     await turn.accepted;
@@ -171,14 +165,7 @@ export class ChatService {
   // Resolves when the turn has stopped. Does nothing to a chat with no turn, apart from cancelling
   // any approval still pending.
   interrupt(chatId: string): Promise<void> {
-    return this.#queue.run(chatId, async () => {
-      this.#interrupting.add(chatId);
-      try {
-        await this.#interrupt(chatId);
-      } finally {
-        this.#interrupting.delete(chatId);
-      }
-    });
+    return this.#queue.run(chatId, () => this.#interrupt(chatId));
   }
 
   // While a turn runs, `whenRunning` must say what to do with it.
