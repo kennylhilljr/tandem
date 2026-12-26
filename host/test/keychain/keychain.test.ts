@@ -280,6 +280,31 @@ describe("createRedactor (TDM-SEC-001)", () => {
     expect(redact(String.raw`<sk\\u\u003005cmarker>`)).toBe("<[redacted]>");
   });
 
+  it.each([
+    ["a code for the backslash", String.raw`sk\x5c`, String.raw`sk\u005cu00785c`],
+    ["a hex code for the backslash", String.raw`sk\y5c`, String.raw`sk\x5cu00795c`],
+    ["a nested code for the backslash", String.raw`sk\x5c`, String.raw`sk\\u005cu00785c`],
+    ["the only backslash", String.raw`sk\x5c`, String.raw`sk\u00785c`],
+    ["an escaped backslash", String.raw`sk\x5c`, String.raw`sk\\u00785c`],
+    ["a code, before a short escape", "sk\\\nz", String.raw`sk\u005cnz`],
+  ])("does not read plain text as an escape after %s", (_name, key, text) => {
+    const { redact } = createRedactor([key]);
+    expect(redact(text)).toBe(text);
+    expect(redact(JSON.stringify({ key }))).toBe('{"key":"[redacted]"}');
+  });
+
+  it.each([
+    ["both as codes", String.raw`sk\u005c\u00785c`],
+    ["the backslash escaped", String.raw`sk\\\u00785c`],
+    ["both, nested", String.raw`sk\\\\\\u00785c`],
+    ["nested, with every backslash as a code", String.raw`sk\u005c\u005c\u005cu00785c`],
+    ["nested, with the last backslash as a code", String.raw`sk\\\\\u005cu00785c`],
+    ["nested, with the first backslash as a code", String.raw`sk\u005c\\\\u00785c`],
+  ])("hides a key with an escaped character after a backslash: %s", (_name, text) => {
+    const { redact } = createRedactor([String.raw`sk\x5c`]);
+    expect(redact(`<${text}>`)).toBe("<[redacted]>");
+  });
+
   it("stays fast on long runs of backslashes", () => {
     const { redact } = createRedactor(['"sk', String.raw`\sk`, "sk\\", String.raw`a\b`]);
     const text = `a${"\\".repeat(50_000)}`;

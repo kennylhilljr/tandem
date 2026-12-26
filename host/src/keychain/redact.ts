@@ -18,13 +18,13 @@ function codeEnd(text: string, at: number, char: string): number | undefined {
   return undefined;
 }
 
-// Where one character can end, as it is or escaped, preferred end first.
-function charEnds(text: string, start: number, char: string, index: number, afterRun: boolean) {
+// Where one character can end, as it is or escaped, preferred end first. A run before this character
+// already took its backslashes, and spare tells whether it left one to escape this character.
+function charEnds(text: string, start: number, char: string, index: number, spare: boolean) {
   let at = start;
-  // The run before this character already took its backslashes.
-  while (!afterRun && text[at] === "\\") at += 1;
+  while (text[at] === "\\") at += 1;
   const ends: number[] = [];
-  if (afterRun || at > start) {
+  if (spare || at > start) {
     // The code comes first: "\u0075" is one character, not an escaped "u" and four digits.
     const code = codeEnd(text, at, char);
     if (code !== undefined) ends.push(code);
@@ -38,32 +38,37 @@ function charEnds(text: string, start: number, char: string, index: number, afte
   return ends;
 }
 
-// How many characters of the key are matched, and how far into the text that reached.
-type Place = { index: number; at: number };
+// How many characters of the key are matched, and how far into the text that reached. After a run of
+// backslashes, spare tells whether the text had one left that can escape the next character.
+type Place = { index: number; at: number; spare: boolean };
 
 // The places that can follow this one, preferred place first. Escaping can lengthen a run of
 // backslashes or write some as codes. Each one in the key still needs at least one in the text, also
 // when it is a code.
-function nextPlaces(key: string, text: string, { index, at }: Place): Place[] {
-  const afterRun = key[index - 1] === "\\";
-  const places: Place[] = [];
-  if (afterRun || key[index] === "\\") {
-    if (text[at] === "\\") {
-      let next = index;
-      let end = at;
-      for (; text[end] === "\\"; end += 1) if (key[next] === "\\") next += 1;
-      return [{ index: next, at: end }];
+function nextPlaces(key: string, text: string, { index, at, spare }: Place): Place[] {
+  if (text[at] === "\\" && (key[index - 1] === "\\" || key[index] === "\\")) {
+    let next = index;
+    let end = at;
+    for (; text[end] === "\\"; end += 1) if (key[next] === "\\") next += 1;
+    const length = end - at;
+    const used = next - index;
+    // Escaping writes each backslash of the key as two, so only one more than that is spare.
+    const places = [{ index: next, at: end, spare: spare || length > 2 * used }];
+    // The last backslash can start a code for a backslash. That code is spare only if the run still
+    // is after decoding, which halves it.
+    const code = codeEnd(text, end, "\\");
+    if (code !== undefined) {
+      places.unshift({ index: next, at: code, spare: spare || length > 4 * used });
     }
-    const code = text[at - 1] === "\\" ? codeEnd(text, at, "\\") : undefined;
-    if (code !== undefined) places.push({ index, at: code });
+    return places;
   }
   const char = key[index];
-  if (char !== undefined && char !== "\\") {
-    for (const end of charEnds(text, at, char, index, afterRun)) {
-      places.push({ index: index + 1, at: end });
-    }
-  }
-  return places;
+  if (char === undefined || char === "\\") return [];
+  return charEnds(text, at, char, index, spare).map((end) => ({
+    index: index + 1,
+    at: end,
+    spare: false,
+  }));
 }
 
 // Keeps the memory for a huge text small.
@@ -81,10 +86,10 @@ function matchEnd(
   type Step = { place: Place; id: number; from?: Step };
   const stepTo = (place: Place, from?: Step): Step => ({
     place,
-    id: place.at * (key.length + 1) + place.index,
+    id: (place.at * (key.length + 1) + place.index) * 2 + Number(place.spare),
     ...(from && { from }),
   });
-  const open = [stepTo({ index: 0, at: start })];
+  const open = [stepTo({ index: 0, at: start, spare: false })];
   for (let step = open.pop(); step; step = open.pop()) {
     let end = ends.get(step.id);
     if (end === undefined) {
