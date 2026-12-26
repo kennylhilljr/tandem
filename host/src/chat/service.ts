@@ -5,7 +5,9 @@ import type { Provider, ProviderAdapter, SharedContext } from "../adapters/contr
 import type { ApprovalDecider } from "../approvals/decider.js";
 import type { Store } from "../store/store.js";
 import type { Chat, ChatStatus, EventRecord, Segment } from "../store/types.js";
+import type { WhenRunning } from "../protocol/types.js";
 import type { WorktreeManager } from "../worktrees/manager.js";
+import { cancelMove, ChatQueue, stageMove, type StagingChat } from "./staging.js";
 import { TurnRunner, type TurnEvent } from "./turn-runner.js";
 
 export type ChatUpdate =
@@ -50,6 +52,7 @@ export class ChatService {
   readonly #adapters: ReadonlyMap<Provider, ProviderAdapter>;
   readonly #shared: SharedContext;
   readonly #turns = new Map<string, TurnRunner>();
+  readonly #queue = new ChatQueue();
   readonly #listeners = new Set<(update: ChatUpdate) => void>();
   readonly #outbox: ChatUpdate[] = [];
   #publishing = false;
@@ -121,6 +124,13 @@ export class ChatService {
 
   // Resolves once the provider has accepted or refused the turn, which then runs on.
   async send(chatId: string, message: string): Promise<Chat> {
+    // The queue is left as soon as the turn has started, so that it can be stopped.
+    const turn = await this.#queue.run(chatId, () => this.#send(chatId, message));
+    await turn.accepted;
+    return this.#chat(chatId);
+  }
+
+  #send(chatId: string, message: string): TurnRunner {
     const chat = this.#chat(chatId);
     if (chat.status === "awaiting_approval" || this.#decider.pending(chatId).length > 0) {
       throw new ChatError("approval_pending", "answer the pending approval first");
@@ -149,13 +159,36 @@ export class ChatService {
     });
     const turn = this.#startTurn(chat, segment, adapter, message);
     this.#publish(this.#changed(chatId), { type: "event_added", event });
-    await turn.accepted;
-    return this.#chat(chatId);
+    return turn;
   }
 
   // Resolves when the turn has stopped. Does nothing to a chat with no turn, apart from cancelling
   // any approval still pending.
   async interrupt(chatId: string): Promise<void> {
+    // The chat's place in the queue is held only until the stop is under way. The turn keeps the
+    // chat busy from there, and a later interrupt has to be able to join the stop or try again.
+    // Wrapped, so that the queue does not wait for the stop.
+    const { stopped } = await this.#queue.run(chatId, () => ({
+      stopped: this.#interrupt(chatId),
+    }));
+    await stopped;
+  }
+
+  // While a turn runs, `whenRunning` must say what to do with it.
+  stageMove(chatId: string, provider: Provider, whenRunning?: WhenRunning): Promise<Chat> {
+    return this.#queue.run(chatId, () => {
+      this.#chat(chatId);
+      // Refused now, so that no move is staged that could never be made.
+      this.#adapter(provider);
+      return stageMove(this.#staging(chatId), provider, whenRunning);
+    });
+  }
+
+  cancelMove(chatId: string): Promise<Chat> {
+    return this.#queue.run(chatId, () => cancelMove(this.#staging(chatId)));
+  }
+
+  async #interrupt(chatId: string): Promise<void> {
     this.#chat(chatId);
     const turn = this.#turns.get(chatId);
     if (turn === undefined) this.#decider.cancelAll(chatId);
@@ -194,6 +227,22 @@ export class ChatService {
       }
     }
     if (errors.length > 0) throw new AggregateError(errors, "some chats could not be recovered");
+  }
+
+  #staging(chatId: string): StagingChat {
+    return {
+      read: () => this.#chat(chatId),
+      busy: () =>
+        this.#turns.has(chatId) ||
+        BUSY.includes(this.#chat(chatId).status) ||
+        this.#decider.pending(chatId).length > 0,
+      interrupt: () => this.#interrupt(chatId),
+      save: (stagedProvider) => {
+        const chat = this.#store.updateChat(chatId, { stagedProvider });
+        this.#publish({ type: "chat_changed", chat });
+        return chat;
+      },
+    };
   }
 
   #startTurn(chat: Chat, segment: Segment, adapter: ProviderAdapter, message: string): TurnRunner {

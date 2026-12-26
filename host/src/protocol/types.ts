@@ -92,6 +92,8 @@ export type FailureReason =
   | "not_found"
   | "not_a_repository"
   | "turn_running"
+  // A turn is running, so staging a move must say what to do with it.
+  | "choice_required"
   | "approval_settled"
   | "provider_failed"
   | "keychain_failed"

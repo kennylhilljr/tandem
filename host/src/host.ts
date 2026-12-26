@@ -6,6 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { AdapterParts, AdapterSet } from "./adapters/registry.js";
 import { AskInChat } from "./approvals/ask-in-chat.js";
 import { ChatError, ChatService, titleOf, type ChatErrorCode } from "./chat/service.js";
+import { StagingError, type StagingRefusal } from "./chat/staging.js";
 import { KeychainBridge } from "./keychain/bridge.js";
 import type { Keychain } from "./keychain/keychain.js";
 import { createLogger, type Logger } from "./keychain/logger.js";
@@ -41,13 +42,15 @@ const FORCE_EXIT_MS = 5000;
 // How long the providers may take to stop their turns before the adapters are closed anyway.
 const INTERRUPT_MS = 2000;
 
-const REASONS: Partial<Record<ChatErrorCode, FailureReason>> = {
+const REASONS: Partial<Record<ChatErrorCode | StagingRefusal, FailureReason>> = {
   unknown_project: "not_found",
   unknown_chat: "not_found",
   unknown_provider: "provider_failed",
   turn_running: "turn_running",
   approval_pending: "turn_running",
   move_not_available: "not_available",
+  choice_required: "choice_required",
+  move_in_progress: "turn_running",
 };
 
 export function createHost(options: HostOptions): Host {
@@ -197,8 +200,9 @@ export function createHost(options: HostOptions): Host {
       await service.interrupt(chatId);
       return null;
     },
-    "chats.stageMove": notAvailable,
-    "chats.cancelMove": notAvailable,
+    "chats.stageMove": ({ chatId, provider, whenRunning }) =>
+      write(() => service.stageMove(chatId, provider, whenRunning)),
+    "chats.cancelMove": ({ chatId }) => write(() => service.cancelMove(chatId)),
     "approvals.pending": async ({ chatId }) =>
       decider.pending(findChat(chatId).id).map(shownApproval),
     "approvals.answer": async ({ approvalId, decision }) => {
@@ -291,7 +295,8 @@ function withReasons(api: HostApi, logger: Logger): HostApi {
         return await call(params);
       } catch (error) {
         if (error instanceof HostError) throw error;
-        const reason = error instanceof ChatError ? REASONS[error.code] : undefined;
+        const known = error instanceof ChatError || error instanceof StagingError;
+        const reason = known ? REASONS[error.code] : undefined;
         if (reason) throw new HostError(reason);
         logger.error(`${method} failed`, error);
         throw error instanceof ProviderKeyError ? new HostError("keychain_failed") : error;

@@ -22,6 +22,7 @@ const FAILURES: Record<FailureReason, string> = {
   not_found: "that item no longer exists",
   not_a_repository: "that folder is not a git repository",
   turn_running: "a turn is running in this chat",
+  choice_required: "choose whether to move after this turn or stop it now",
   approval_settled: "that approval request is already settled",
   provider_failed: "the provider could not start",
   keychain_failed: "the Keychain could not be used",

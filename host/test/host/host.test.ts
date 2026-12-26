@@ -185,19 +185,13 @@ describe("host requests", () => {
     expect(events.at(-1)).toMatchObject({ type: "turn_done", body: { status: "interrupted" } });
   });
 
-  it("says that moves and packets are not available yet", async () => {
+  it("says that packets are not available yet", async () => {
     const running = start();
     const { id: chatId } = await newChat(running);
 
-    const refusals = [
-      await running.refused("chats.stageMove", { chatId, provider: "codex" }),
-      await running.refused("chats.cancelMove", { chatId }),
-      await running.refused("packets.get", { chatId, toSegmentId: "s" }),
-    ];
+    const error = await running.refused("packets.get", { chatId, toSegmentId: "s" });
 
-    for (const error of refusals) {
-      expect(error).toMatchObject({ code: "failed", reason: "not_available" });
-    }
+    expect(error).toMatchObject({ code: "failed", reason: "not_available" });
   });
 
   it("answers not_found for an unknown project or chat", async () => {
