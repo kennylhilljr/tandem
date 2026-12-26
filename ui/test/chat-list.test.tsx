@@ -253,4 +253,50 @@ describe("chat list", () => {
 
     expect(row("Slow").textContent).toContain("running");
   });
+
+  it("keeps a project added while the list was being refreshed", async () => {
+    const host = new FakeHost();
+    await addProject(host, "one");
+    await open(host);
+    // Holds back the refresh's chat list, and nothing else.
+    const send = host.send.bind(host);
+    let finish = () => {};
+    const gate = new Promise<void>((resolve) => (finish = resolve));
+    host.send = async (request) => {
+      if (request.method === "chats.list") await gate;
+      return send(request);
+    };
+    await run(() => host.ready());
+
+    fireEvent.change(screen.getByRole("textbox", { name: "Repository path" }), {
+      target: { value: "two" },
+    });
+    await run(() => fireEvent.click(button("Add project")));
+    await run(finish);
+
+    expect(button("two").getAttribute("aria-current")).toBe("true");
+    expect(button("New chat")).toBeDefined();
+  });
+
+  it("opens the newest chat by what was pushed during the first load", async () => {
+    const host = new FakeHost();
+    await addProject(host, "one");
+    await addProject(host, "two");
+    addChat(host, "claude", "Newest at first").lastActivityAt = 20;
+    const other = addChat(host, "codex", "Newest by push", "project-2");
+    other.lastActivityAt = 10;
+
+    host.hold();
+    await open(host);
+    // Delivers the projects and holds back the chat lists, which are taken before the change.
+    await run(() => {
+      host.release();
+      host.hold();
+    });
+    await run(() => host.change(other.id, { lastActivityAt: 30 }));
+    await run(() => host.release());
+
+    expect(screen.getByRole("heading", { name: "Newest by push" })).toBeDefined();
+    expect(button("two").getAttribute("aria-current")).toBe("true");
+  });
 });

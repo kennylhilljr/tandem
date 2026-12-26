@@ -55,6 +55,8 @@ function Workspace({ client, toggle }: { client: HostClient; toggle: ReactNode }
   const drafts = useRef(0);
   // Chats that changed since the newest load began, which its answer may not show.
   const changed = useRef(new Map<string, Chat>());
+  // Projects added since then, likewise.
+  const added = useRef(new Map<string, Project>());
 
   function keep(chat: Chat): void {
     changed.current.set(chat.id, chat);
@@ -69,6 +71,7 @@ function Workspace({ client, toggle }: { client: HostClient; toggle: ReactNode }
     async function load(): Promise<void> {
       const mine = ++newest;
       changed.current = new Map();
+      added.current = new Map();
       setFailure(undefined);
       try {
         const listed = await client["projects.list"]({});
@@ -76,11 +79,14 @@ function Workspace({ client, toggle }: { client: HostClient; toggle: ReactNode }
           listed.map(({ id }) => client["chats.list"]({ projectId: id })),
         );
         if (closed || mine !== newest) return;
-        const all = lists.flat();
-        setProjects(listed);
-        setChats(new Map([...all.map((chat) => [chat.id, chat] as const), ...changed.current]));
+        const merged = new Map(lists.flat().map((chat) => [chat.id, chat]));
+        for (const [id, chat] of changed.current) merged.set(id, chat);
+        const known = new Map(listed.map((project) => [project.id, project]));
+        for (const [id, project] of added.current) known.set(id, project);
+        setProjects([...known.values()]);
+        setChats(merged);
         // The first load opens the chat with the newest activity in any project.
-        const [latest] = all.sort((a, b) => b.lastActivityAt - a.lastActivityAt);
+        const [latest] = [...merged.values()].sort((a, b) => b.lastActivityAt - a.lastActivityAt);
         setView((now) => {
           if (now.projectId !== undefined) return now;
           if (latest) return { projectId: latest.projectId, open: { chatId: latest.id } };
@@ -124,9 +130,13 @@ function Workspace({ client, toggle }: { client: HostClient; toggle: ReactNode }
           onSelect={(projectId) =>
             setView((now) => (now.projectId === projectId ? now : { projectId }))
           }
-          onAdded={(added) => {
-            setProjects((known = []) => [...known.filter(({ id }) => id !== added.id), added]);
-            setView((now) => (now.projectId === added.id ? now : { projectId: added.id }));
+          onAdded={(project) => {
+            added.current.set(project.id, project);
+            // A project added before keeps its place.
+            setProjects((known = []) =>
+              known.some(({ id }) => id === project.id) ? known : [...known, project],
+            );
+            setView((now) => (now.projectId === project.id ? now : { projectId: project.id }));
           }}
         />
         {project ? (
