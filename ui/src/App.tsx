@@ -1,7 +1,9 @@
-import type { Chat, Project } from "@tandem/host/protocol";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import type { Chat, Project, Provider } from "@tandem/host/protocol";
+import { useEffect, useRef, useState } from "react";
 import { ChatView, PROVIDER_NAMES } from "./chat/ChatView";
 import { Composer } from "./chat/Composer";
+import { ChatProviderToggle, ProviderToggle } from "./chat/ProviderToggle";
+import { togglePosition } from "./chat/toggle-position";
 import { HostClient } from "./host/client";
 import { useHostFailure } from "./host/shell-status";
 import { tauriTransport } from "./host/tauri-transport";
@@ -12,11 +14,9 @@ import "./styles.css";
 type Props = {
   // The shell's agent host when left out.
   client?: HostClient;
-  // The slot in the composer for the provider toggle.
-  toggle?: ReactNode;
 };
 
-export function App({ client: given, toggle }: Props) {
+export function App({ client: given }: Props) {
   const [own, setOwn] = useState<HostClient>();
   useEffect(() => {
     if (given) return;
@@ -30,7 +30,7 @@ export function App({ client: given, toggle }: Props) {
   return (
     <div className="window">
       {client ? (
-        <Workspace client={client} toggle={toggle} reason={reason} />
+        <Workspace client={client} reason={reason} />
       ) : (
         <main>
           <h1 className="app-name">Tandem</h1>
@@ -46,13 +46,12 @@ type View = { projectId?: string; open?: Open };
 
 type WorkspaceProps = {
   client: HostClient;
-  toggle: ReactNode;
   // Why the shell could not run the host, once it has given up.
   reason: string | undefined;
 };
 
 // The project and chat list on the left, and the open chat.
-function Workspace({ client, toggle, reason }: WorkspaceProps) {
+function Workspace({ client, reason }: WorkspaceProps) {
   // Undefined until the host has answered.
   const [projects, setProjects] = useState<Project[]>();
   // The chats of every project, by id.
@@ -70,6 +69,13 @@ function Workspace({ client, toggle, reason }: WorkspaceProps) {
   function keep(chat: Chat): void {
     changed.current.set(chat.id, chat);
     setChats((known) => new Map(known).set(chat.id, chat));
+  }
+
+  // The host remembers a new chat's provider for its project, and pushes nothing to say so.
+  function remember(project: Project, provider: Provider): void {
+    const updated = { ...project, defaultProvider: provider };
+    added.current.set(project.id, updated);
+    setProjects((known) => known?.map((other) => (other.id === project.id ? updated : other)));
   }
 
   useEffect(() => {
@@ -180,14 +186,23 @@ function Workspace({ client, toggle, reason }: WorkspaceProps) {
             Starting the agent host...
           </p>
         ) : null}
-        {chat ? <ChatView key={chat.id} client={client} chat={chat} toggle={toggle} /> : null}
+        {chat ? (
+          <ChatView
+            key={chat.id}
+            client={client}
+            chat={chat}
+            toggle={<ChatProviderToggle key={chat.id} client={client} chat={chat} />}
+          />
+        ) : null}
         {project && draft !== undefined ? (
           <NewChat
             key={draft}
             client={client}
             project={project}
-            toggle={toggle}
-            onCreated={keep}
+            onCreated={(chat) => {
+              keep(chat);
+              remember(project, chat.currentProvider);
+            }}
             onSent={(chatId) =>
               // Not if something else was opened while the message was being sent.
               setView((now) =>
@@ -209,34 +224,34 @@ function Workspace({ client, toggle, reason }: WorkspaceProps) {
 type NewChatProps = {
   client: HostClient;
   project: Project;
-  toggle: ReactNode;
   onCreated(chat: Chat): void;
   onSent(chatId: string): void;
 };
 
-// An empty composer. The first message makes the chat, with the project's remembered provider.
-function NewChat({ client, project, toggle, onCreated, onSent }: NewChatProps) {
+// An empty composer. The first message makes the chat, with the provider the toggle shows.
+function NewChat({ client, project, onCreated, onSent }: NewChatProps) {
   // Kept so that sending again after a failure does not make a second chat.
   const created = useRef<Chat>(undefined);
+  const [picked, setPicked] = useState<Provider>();
+  const provider = togglePosition({ picked, remembered: project.defaultProvider });
 
   return (
     <section className="chat" aria-label="New chat">
       <header className="chat-header">
         <h2>New chat</h2>
-        <span className="badge">{PROVIDER_NAMES[project.defaultProvider]}</span>
+        <span className="badge">{PROVIDER_NAMES[provider]}</span>
       </header>
       <div className="transcript" />
       <Composer
         running={false}
-        toggle={toggle}
+        toggle={<ProviderToggle position={provider} onPick={setPicked} />}
         onSend={async (text) => {
-          if (!created.current) {
-            created.current = await client["chats.create"]({
-              projectId: project.id,
-              provider: project.defaultProvider,
-            });
+          // A chat made for the other provider is left behind: it has no messages to move.
+          if (created.current?.currentProvider !== provider) {
+            created.current = await client["chats.create"]({ projectId: project.id, provider });
             onCreated(created.current);
           }
+          setPicked(provider);
           const { id } = created.current;
           await client["chats.send"]({ chatId: id, text });
           onSent(id);
