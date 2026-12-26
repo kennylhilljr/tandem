@@ -6,3 +6,4 @@
 - An approval is answered through the decider. The service records the answer before it returns it to the adapter. If it cannot record it, the action is cancelled. If the decider fails, the action is denied.
 - A request still open when its turn ends is recorded as cancelled.
 - `recover` adds only `turn_interrupted`. A request left open by a restart gets no `approval_resolved`, so a reader of the events treats it as closed by the interruption.
+- When a turn's stream fails, the service stops the provider before the chat returns to idle. If the provider refuses, the chat stays running and takes no new message until `interrupt` succeeds or the app restarts, because the provider may still be changing the worktree.

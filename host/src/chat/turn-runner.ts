@@ -53,6 +53,11 @@ export class TurnRunner {
   #stopping = false;
   #over = false;
   #markAccepted!: () => void;
+  #markStopped!: () => void;
+  // Resolves when the provider has taken an interrupt.
+  readonly #stopped = new Promise<void>((resolve) => {
+    this.#markStopped = resolve;
+  });
 
   constructor(options: TurnOptions) {
     this.#options = options;
@@ -66,11 +71,13 @@ export class TurnRunner {
     const { adapter, recorder } = this.#options;
     this.#stopping = true;
     this.#cancelPending();
-    for (const requestId of [...this.#open]) this.#answer(requestId, "cancel", "running");
-    // Without a ref the provider has not accepted the turn yet, and #run stops it when it does.
+    for (const requestId of [...this.#open]) this.#answer(requestId, "cancel");
+    // The provider cannot be stopped until it has accepted the turn.
+    if (this.#ref === undefined) await this.accepted;
     if (this.#ref !== undefined && !this.#over) {
       try {
         await adapter.interrupt(this.#ref);
+        this.#markStopped();
       } catch (error) {
         if (!this.#over) {
           // The turn goes on, so it may ask for approval again.
@@ -100,12 +107,12 @@ export class TurnRunner {
       try {
         recorder.saveRef(turn.ref);
         this.#markAccepted();
-        if (this.#stopping) this.#stopProvider(turn.ref);
         await this.#consume(turn.events);
       } catch (error) {
-        // Nothing reads the stream any more, so the provider must not go on working.
-        this.#stopProvider(turn.ref);
         this.#fail(error);
+        this.#markAccepted();
+        // Nothing reads the stream any more, so the provider must not go on working.
+        await this.#cleanUp(turn.ref);
       }
     } finally {
       this.#close();
@@ -151,7 +158,7 @@ export class TurnRunner {
     // An interrupt or the end of the turn may have cancelled the request while it was waiting.
     if (!this.#open.has(requestId)) return "cancel";
     try {
-      this.#answer(requestId, decision, this.#open.size > 1 ? "awaiting_approval" : "running");
+      this.#answer(requestId, decision);
     } catch {
       // An action whose approval could not be recorded must not go ahead.
       return "cancel";
@@ -159,9 +166,10 @@ export class TurnRunner {
     return decision;
   }
 
-  #answer(requestId: string, decision: ApprovalDecision, status?: ChatStatus): void {
+  #answer(requestId: string, decision: ApprovalDecision): void {
     // Closed before publishing, so a listener that interrupts now does not answer it again.
-    this.#open.delete(requestId);
+    if (!this.#open.delete(requestId)) return;
+    const status: ChatStatus = this.#open.size > 0 ? "awaiting_approval" : "running";
     try {
       this.#options.recorder.record(
         { type: "approval_resolved", body: { requestId, decision } },
@@ -200,11 +208,22 @@ export class TurnRunner {
     for (const requestId of [...this.#open]) this.#answer(requestId, "cancel");
   }
 
-  #stopProvider(ref: string): void {
-    this.#options.adapter.interrupt(ref).catch(() => {
-      // The turn goes on until the provider ends it.
-      this.#stopping = false;
-    });
+  // Returns once the provider has stopped. If it refuses, it may still be working, so the turn is
+  // held, and the chat stays busy, until a later interrupt succeeds or the app restarts.
+  async #cleanUp(ref: string): Promise<void> {
+    const { adapter, recorder } = this.#options;
+    try {
+      await adapter.interrupt(ref);
+      return;
+    } catch (error) {
+      try {
+        const message = `could not stop: ${text(error)}`;
+        recorder.record({ type: "error", body: { message } });
+      } catch {
+        // The store cannot take the error either.
+      }
+    }
+    await this.#stopped;
   }
 
   // A failure to record stays with this chat: it must not reach the caller or another turn.

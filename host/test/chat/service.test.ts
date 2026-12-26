@@ -1,13 +1,14 @@
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { devNull, tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Provider, ProviderAdapter, Turn } from "../../src/adapters/contract.js";
-import type { ApprovalRequest } from "../../src/adapters/events.js";
+import type { AgentEvent, ApprovalRequest } from "../../src/adapters/events.js";
 import { AskInChat } from "../../src/approvals/ask-in-chat.js";
 import { ChatService, type ChatUpdate } from "../../src/chat/service.js";
 import { Store } from "../../src/store/store.js";
+import type { EventRecord } from "../../src/store/types.js";
 import { WorktreeManager } from "../../src/worktrees/manager.js";
 import { createGate, FakeAdapter, type Step } from "../fakes/fake-adapter.js";
 
@@ -49,6 +50,17 @@ function newService(adapters: [Provider, ProviderAdapter][] = [["claude", claude
 beforeEach(() => {
   folder = mkdtempSync(join(tmpdir(), "tandem-chat-"));
   const repo = join(folder, "repo");
+  // Git reads none of the machine's configuration, here or in the worktree manager. It could
+  // otherwise sign the commit or run hooks outside the temporary folder.
+  vi.stubEnv("HOME", folder);
+  vi.stubEnv("XDG_CONFIG_HOME", folder);
+  vi.stubEnv("GIT_CONFIG_GLOBAL", devNull);
+  vi.stubEnv("GIT_CONFIG_NOSYSTEM", "1");
+  for (const name of ["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_DIR", "GIT_WORK_TREE"]) {
+    vi.stubEnv(name, undefined);
+  }
+  vi.stubEnv("GIT_INDEX_FILE", undefined);
+  vi.stubEnv("GIT_TEMPLATE_DIR", undefined);
   const git = (...args: string[]) =>
     execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], {
       stdio: "ignore",
@@ -77,6 +89,7 @@ beforeEach(() => {
 afterEach(() => {
   store.close();
   rmSync(folder, { recursive: true, force: true });
+  vi.unstubAllEnvs();
 });
 
 const create = (message = "hello", provider: Provider = "claude") =>
@@ -91,6 +104,17 @@ const decisions = (chatId: string) =>
     .flatMap((event) => (event.type === "approval_resolved" ? [event.body.decision] : []));
 
 describe("createChat and send", () => {
+  it("runs the tests' git with the repository's own configuration only", () => {
+    const scopes = execFileSync(
+      "git",
+      ["-C", join(folder, "repo"), "config", "--list", "--show-scope"],
+      { encoding: "utf8" },
+    );
+    expect(new Set(scopes.trim().split("\n").map((line) => line.split("\t")[0]))).toEqual(
+      new Set(["local"]),
+    );
+  });
+
   it("TDM-CHAT-001: lists chats from both providers in one ordered list", async () => {
     const first = await create("one", "claude");
     await service.settled(first.id);
@@ -143,14 +167,18 @@ describe("createChat and send", () => {
       return start(input);
     };
     claude.script({ steps: [say("hi")] });
+    // Checked after the turn, because the service swallows what a listener throws.
+    const seen: { published: EventRecord; stored: EventRecord[] }[] = [];
     service.subscribe((update) => {
       if (update.type !== "event_added") return;
-      expect(store.listEvents(update.event.chatId)).toContainEqual(update.event);
+      seen.push({ published: update.event, stored: store.listEvents(update.event.chatId) });
     });
     const chat = await create();
     await service.settled(chat.id);
 
     expect(seenAtStart).toEqual(["running", "user_message"]);
+    expect(seen).toHaveLength(3);
+    for (const { published, stored } of seen) expect(stored).toContainEqual(published);
     expect(updates.flatMap((u) => (u.type === "event_added" ? [u.event.type] : []))).toEqual(
       types(chat.id),
     );
@@ -309,6 +337,103 @@ describe("approvals and interrupt", () => {
     await stopped;
 
     expect(claude.calls.map((call) => call.op)).toEqual(["start", "interrupt"]);
+    expect(status(chat.id)).toBe("idle");
+  });
+
+  it("stays awaiting approval until the last open request is cancelled", async () => {
+    const stop = createGate();
+    claude.start = async (input) => ({
+      ref: "two",
+      events: (async function* (): AsyncGenerator<AgentEvent> {
+        for (const request of [command("r1"), command("r2")]) {
+          yield { type: "approval_requested", body: request, raw: {} };
+          void input.onApproval(request);
+        }
+        await stop.opened;
+        yield { type: "turn_done", body: { status: "interrupted" }, raw: {} };
+      })(),
+    });
+    claude.interrupt = async () => stop.open();
+    const seen: (string | undefined)[] = [];
+    service.subscribe((update) => {
+      if (update.type === "event_added" && update.event.type === "approval_resolved") {
+        seen.push(status(update.event.chatId));
+      }
+    });
+    const chat = await create();
+    await expect.poll(() => decider.pending(chat.id).length).toBe(2);
+    await service.interrupt(chat.id);
+
+    expect(seen).toEqual(["awaiting_approval", "running"]);
+    expect(status(chat.id)).toBe("idle");
+  });
+
+  it("tells the caller when a turn not yet accepted could not be stopped", async () => {
+    const gate = createGate();
+    claude.script({ steps: [{ wait: gate }] });
+    const start = claude.start.bind(claude);
+    const accept = createGate();
+    claude.start = async (input) => {
+      await accept.opened;
+      return start(input);
+    };
+    claude.interrupt = async () => {
+      throw new Error("refused");
+    };
+    const creating = create();
+    await expect.poll(() => updates.length).toBeGreaterThan(0);
+    const [first] = store.listChats(projectId);
+    const refused = expect(service.interrupt(first!.id)).rejects.toThrow("refused");
+    accept.open();
+    const chat = await creating;
+    await refused;
+
+    expect(errors(chat.id)).toEqual(["could not stop: refused"]);
+    expect(status(chat.id)).toBe("running");
+    gate.open();
+    await service.settled(chat.id);
+    expect(status(chat.id)).toBe("idle");
+  });
+
+  const brokenStream = async (): Promise<Turn> => ({
+    ref: "broken",
+    events: (async function* (): AsyncGenerator<AgentEvent> {
+      throw new Error("stream broke");
+    })(),
+  });
+
+  it("takes no other turn until the provider of a failed stream has stopped", async () => {
+    const stopping = createGate();
+    claude.start = brokenStream;
+    claude.interrupt = async () => {
+      stopping.arrive();
+      await stopping.opened;
+    };
+    const chat = await create();
+    await stopping.reached;
+
+    expect(errors(chat.id)).toEqual(["stream broke"]);
+    expect(status(chat.id)).toBe("running");
+    await expect(service.send(chat.id, "more")).rejects.toMatchObject({ code: "turn_running" });
+    stopping.open();
+    await service.settled(chat.id);
+    expect(status(chat.id)).toBe("idle");
+  });
+
+  it("keeps the chat busy when that provider cannot be stopped, until a stop succeeds", async () => {
+    let refuse = true;
+    claude.start = brokenStream;
+    claude.interrupt = async () => {
+      if (refuse) throw new Error("refused");
+    };
+    const chat = await create();
+    await expect.poll(() => errors(chat.id).length).toBe(2);
+
+    expect(errors(chat.id)[1]).toBe("could not stop: refused");
+    expect(status(chat.id)).toBe("running");
+    await expect(service.send(chat.id, "more")).rejects.toMatchObject({ code: "turn_running" });
+    refuse = false;
+    await service.interrupt(chat.id);
     expect(status(chat.id)).toBe("idle");
   });
 
