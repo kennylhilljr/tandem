@@ -1,0 +1,233 @@
+// Runs one turn on one adapter: calls the provider, records what it streams, and carries approval
+// requests to the decider and the answers back.
+import type {
+  ApprovalDecision,
+  ProviderAdapter,
+  Turn,
+  TurnInput,
+} from "../adapters/contract.js";
+import { endsTurn, type AgentEvent, type ApprovalRequest } from "../adapters/events.js";
+import type { ApprovalDecider } from "../approvals/decider.js";
+import type { ChatStatus, NewEvent } from "../store/types.js";
+
+// An event of this turn. The recorder adds the chat and segment.
+export type TurnEvent = NewEvent extends infer E
+  ? E extends NewEvent
+    ? Omit<E, "chatId" | "segmentId">
+    : never
+  : never;
+
+export type TurnRecorder = {
+  // Commits the event and any new status together, then publishes them.
+  record(event: TurnEvent, status?: ChatStatus): void;
+  saveRef(ref: string): void;
+  // The turn is over: the chat can take another one and returns to idle.
+  finish(): void;
+};
+
+export type TurnOptions = {
+  adapter: ProviderAdapter;
+  decider: ApprovalDecider;
+  recorder: TurnRecorder;
+  chatId: string;
+  segmentId: string;
+  // Null starts a new provider conversation.
+  ref: string | null;
+  input: Omit<TurnInput, "onApproval">;
+};
+
+// `recorded` resolves once the request is in the store, or when there is no more reason to wait.
+type Slot = { recorded: Promise<void>; release: () => void };
+
+export class TurnRunner {
+  // Resolves when the provider has accepted or refused the turn.
+  readonly accepted: Promise<void>;
+  // Resolves when the turn is over. Neither promise rejects.
+  readonly done: Promise<void>;
+
+  readonly #options: TurnOptions;
+  // Request ids recorded and not yet answered.
+  readonly #open = new Set<string>();
+  readonly #slots = new Map<string, Slot>();
+  #ref: string | undefined;
+  #stopping = false;
+  #over = false;
+  #markAccepted!: () => void;
+
+  constructor(options: TurnOptions) {
+    this.#options = options;
+    this.accepted = new Promise((resolve) => {
+      this.#markAccepted = resolve;
+    });
+    this.done = this.#run();
+  }
+
+  async interrupt(): Promise<void> {
+    const { adapter, recorder } = this.#options;
+    this.#stopping = true;
+    this.#cancelPending();
+    for (const requestId of [...this.#open]) this.#answer(requestId, "cancel", "running");
+    // Without a ref the provider has not accepted the turn yet, and #run stops it when it does.
+    if (this.#ref !== undefined && !this.#over) {
+      try {
+        await adapter.interrupt(this.#ref);
+      } catch (error) {
+        if (!this.#over) {
+          // The turn goes on, so it may ask for approval again.
+          this.#stopping = false;
+          recorder.record({ type: "error", body: { message: `could not stop: ${text(error)}` } });
+          throw error;
+        }
+      }
+    }
+    await this.done;
+  }
+
+  async #run(): Promise<void> {
+    const { adapter, recorder, ref, input } = this.#options;
+    // Lets the caller finish publishing that the chat is running before the provider is called.
+    await Promise.resolve();
+    try {
+      let turn: Turn;
+      try {
+        const request: TurnInput = { ...input, onApproval: (asked) => this.#approve(asked) };
+        turn = ref === null ? await adapter.start(request) : await adapter.send(ref, request);
+      } catch (error) {
+        this.#fail(error);
+        return;
+      }
+      this.#ref = turn.ref;
+      try {
+        recorder.saveRef(turn.ref);
+        this.#markAccepted();
+        if (this.#stopping) this.#stopProvider(turn.ref);
+        await this.#consume(turn.events);
+      } catch (error) {
+        // Nothing reads the stream any more, so the provider must not go on working.
+        this.#stopProvider(turn.ref);
+        this.#fail(error);
+      }
+    } finally {
+      this.#close();
+      this.#markAccepted();
+    }
+  }
+
+  async #consume(events: AsyncIterable<AgentEvent>): Promise<void> {
+    for await (const event of events) {
+      if (endsTurn(event)) {
+        // Answers go before the event that ends the turn.
+        this.#cancelOpen();
+        this.#options.recorder.record(event);
+        return;
+      }
+      if (event.type === "approval_requested") {
+        const { requestId } = event.body;
+        this.#open.add(requestId);
+        this.#options.recorder.record(event, "awaiting_approval");
+        this.#slot(requestId).release();
+      } else {
+        this.#options.recorder.record(event);
+      }
+    }
+    throw new Error("the provider's stream ended before the turn was done");
+  }
+
+  async #approve(request: ApprovalRequest): Promise<ApprovalDecision> {
+    const { decider, chatId, segmentId, adapter } = this.#options;
+    const { requestId } = request;
+    if (this.#over) return "cancel";
+    await this.#slot(requestId).recorded;
+    if (!this.#open.has(requestId)) return "cancel";
+    let decision: ApprovalDecision = "cancel";
+    if (!this.#stopping) {
+      try {
+        const provider = adapter.provider;
+        decision = await decider.request({ chatId, segmentId, provider, request });
+      } catch {
+        decision = "deny";
+      }
+    }
+    // An interrupt or the end of the turn may have cancelled the request while it was waiting.
+    if (!this.#open.has(requestId)) return "cancel";
+    try {
+      this.#answer(requestId, decision, this.#open.size > 1 ? "awaiting_approval" : "running");
+    } catch {
+      // An action whose approval could not be recorded must not go ahead.
+      return "cancel";
+    }
+    return decision;
+  }
+
+  #answer(requestId: string, decision: ApprovalDecision, status?: ChatStatus): void {
+    // Closed before publishing, so a listener that interrupts now does not answer it again.
+    this.#open.delete(requestId);
+    try {
+      this.#options.recorder.record(
+        { type: "approval_resolved", body: { requestId, decision } },
+        status,
+      );
+    } catch (error) {
+      this.#open.add(requestId);
+      throw error;
+    }
+  }
+
+  #slot(requestId: string): Slot {
+    let slot = this.#slots.get(requestId);
+    if (slot === undefined) {
+      let release!: () => void;
+      const recorded = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      slot = { recorded, release };
+      this.#slots.set(requestId, slot);
+    }
+    return slot;
+  }
+
+  #cancelPending(): void {
+    try {
+      this.#options.decider.cancelAll(this.#options.chatId);
+    } catch {
+      // The turn is stopped or over either way.
+    }
+  }
+
+  #cancelOpen(): void {
+    if (this.#open.size === 0) return;
+    this.#cancelPending();
+    for (const requestId of [...this.#open]) this.#answer(requestId, "cancel");
+  }
+
+  #stopProvider(ref: string): void {
+    this.#options.adapter.interrupt(ref).catch(() => {
+      // The turn goes on until the provider ends it.
+      this.#stopping = false;
+    });
+  }
+
+  // A failure to record stays with this chat: it must not reach the caller or another turn.
+  #fail(error: unknown): void {
+    try {
+      this.#cancelOpen();
+      this.#options.recorder.record({ type: "error", body: { message: text(error) } });
+    } catch {
+      // The store cannot take the error either.
+    }
+  }
+
+  #close(): void {
+    this.#over = true;
+    for (const slot of this.#slots.values()) slot.release();
+    try {
+      this.#options.recorder.finish();
+    } catch {
+      // The chat stays running in the store until `recover` at the next start.
+    }
+  }
+}
+
+function text(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
