@@ -25,6 +25,7 @@ const FAILURES: Record<FailureReason, string> = {
   approval_settled: "that approval request is already settled",
   provider_failed: "the provider could not start",
   keychain_failed: "the Keychain could not be used",
+  not_available: "that is not available yet",
 };
 
 // Thrown by a HostApi implementation to tell the user why a request failed. Only the reason is used:
