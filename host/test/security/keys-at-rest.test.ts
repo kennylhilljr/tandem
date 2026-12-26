@@ -2,6 +2,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { KeychainError } from "../../src/keychain/keychain.js";
 import type { Step } from "../fakes/fake-adapter.js";
 import { makeFolder, reaches, say, startHost, type Running } from "../host/harness.js";
 
@@ -102,20 +103,42 @@ describe("TDM-SEC-001 keys at rest", () => {
     expectNoMarker();
   });
 
+  it("writes no text while a stored key cannot be read, and tries again", async () => {
+    running = startHost(folder.data);
+    running.keychain.entries.set("codex", MARKER);
+    running.keychain.fail("get", new KeychainError("locked"));
+
+    const add = { repoPath: folder.repo, name: `project ${MARKER}` };
+    expect(await running.refused("projects.add", add)).toMatchObject({ reason: "keychain_failed" });
+    expect(await running.call("projects.list", {})).toEqual([]);
+
+    running.keychain.recover();
+    const chatId = await newChat(running);
+    await running.call("chats.send", { chatId, text: `is ${MARKER} mine?` });
+    const { chat, events } = await reaches(running, chatId, "idle");
+
+    expect(chat.title).toBe("is [redacted] mine?");
+    expect(events[0]).toMatchObject({ body: { text: "is [redacted] mine?" } });
+    expect(existsSync(join(folder.data, "tandem.db-wal"))).toBe(true);
+    expectNoMarker();
+    await running.host.close();
+    expectNoMarker();
+  });
+
   it("hides a key in an approval request sent to the UI", async () => {
     running = startHost(folder.data);
     await running.call("keys.set", { provider: "claude", key: MARKER });
     const chatId = await newChat(running);
     const command = `curl -H ${MARKER}`;
     running.fakes.claude.script({
-      steps: [{ approval: { requestId: "r", kind: "command", command, cwd: "/work" } }],
+      steps: [{ approval: { requestId: `r-${MARKER}`, kind: "command", command, cwd: "/work" } }],
     });
     await running.call("chats.send", { chatId, text: "go" });
     const host = running;
 
     await vi.waitFor(async () => {
       expect(await host.call("approvals.pending", { chatId })).toMatchObject([
-        { request: { requestId: "r", kind: "command", command: "curl -H [redacted]" } },
+        { request: { requestId: "r-[redacted]", kind: "command", command: "curl -H [redacted]" } },
       ]);
     });
     expect(running.written()).not.toContain(MARKER);
@@ -132,6 +155,22 @@ describe("TDM-SEC-001 keys at rest", () => {
     await running.call("keys.set", { provider: "claude", key: MARKER });
     const { events } = await running.call("chats.get", { chatId });
 
-    expect(events.at(-1)).toMatchObject({ type: "error", body: { message: "refused [redacted]" } });
+    const hidden = { type: "error", body: { message: "refused [redacted]" } };
+    expect(events.at(-1)).toMatchObject(hidden);
+    await running.host.close();
+
+    // A new host knows no key yet, and reading the chat is the first thing it is asked.
+    running = startHost(folder.data);
+    running.keychain.entries.set("claude", MARKER);
+    running.keychain.fail("get", new KeychainError("locked"));
+    const locked = await running.call("chats.get", { chatId });
+    expect(locked.events.at(-1)).toMatchObject({
+      type: "error",
+      body: { message: "This error is hidden until the Keychain can be read." },
+    });
+    running.keychain.recover();
+    const unlocked = await running.call("chats.get", { chatId });
+    expect(unlocked.events.at(-1)).toMatchObject(hidden);
+    expect(running.written()).not.toContain(MARKER);
   });
 });

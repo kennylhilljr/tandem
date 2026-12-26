@@ -57,7 +57,9 @@ export function createHost(options: HostOptions): Host {
   const logger = createLogger(redactor);
   let server: Server;
   // Not called before the server below exists: nothing here reads a key while it is built.
-  const keychain = options.keychain ?? new KeychainBridge((operation) => server.keychain(operation));
+  const keychain =
+    options.keychain ??
+    new KeychainBridge((operation, signal) => server.keychain(operation, signal));
   const { keys, supplierFor } = createProviderKeys(keychain, redactor);
   const worktrees = new WorktreeManager({ root: join(dataFolder, "worktrees") });
   const { adapters, shared } = options.adapters({ supplierFor, warn: logger.warn });
@@ -96,19 +98,20 @@ export function createHost(options: HostOptions): Host {
     }
   }
 
-  // The redactor hides only keys it knows, so the stored ones are read before the first text of the
-  // user is written (TDM-SEC-001). A Keychain that cannot be read does not stop the chat.
+  // The redactor hides only keys it knows, so every stored key is read before text is written or an
+  // old error is shown (TDM-SEC-001). Rejects when one cannot be read, and the next call tries again.
   function learnKeys(): Promise<unknown> {
-    return (keysLearned ??= Promise.all(
-      PROVIDERS.map((provider) =>
-        keys.has(provider).catch((error: unknown) => {
-          logger.error("a stored key could not be read, so it cannot be hidden yet", error);
-        }),
-      ),
-    ));
+    if (!keysLearned) {
+      const learning = Promise.all(PROVIDERS.map((provider) => keys.has(provider)));
+      keysLearned = learning;
+      learning.catch(() => {
+        keysLearned = undefined;
+      });
+    }
+    return keysLearned;
   }
 
-  // Runs a request that writes. Closing waits for those under way and refuses the rest.
+  // Runs a request that writes, or refuses it while a stored key cannot be read. Closing waits for those under way and refuses the rest.
   async function write<T>(work: () => Promise<T>): Promise<T> {
     const result = learnKeys().then(() => {
       if (closing) throw new Error("the host is closing");
@@ -130,8 +133,8 @@ export function createHost(options: HostOptions): Host {
 
   // Open requests come straight from the provider, not from the store.
   function shownApproval(approval: PendingApproval): PendingApproval {
-    const { requestId, kind } = approval.request;
-    const request = { ...(redactAll(approval.request, redact) as object), requestId, kind };
+    const { kind } = approval.request;
+    const request = { ...(redactAll(approval.request, redact) as object), kind };
     return { ...approval, request } as PendingApproval;
   }
 
@@ -151,11 +154,20 @@ export function createHost(options: HostOptions): Host {
         );
       }),
     "chats.list": async ({ projectId }) => store.listChats(findProject(projectId).id),
-    "chats.get": async ({ chatId }) => ({
-      chat: findChat(chatId),
-      segments: store.listSegments(chatId),
-      events: store.listEvents(chatId).map(shownEvent),
-    }),
+    "chats.get": async ({ chatId }) => {
+      const learned = await learnKeys().then(
+        () => true,
+        (error: unknown) => {
+          logger.error("the errors of a chat are hidden", error);
+          return false;
+        },
+      );
+      return {
+        chat: findChat(chatId),
+        segments: store.listSegments(chatId),
+        events: store.listEvents(chatId).map(learned ? shownEvent : withoutErrorText),
+      };
+    },
     // Makes the chat and its worktree. The first message starts the first segment.
     "chats.create": ({ projectId, provider, title = "" }) =>
       write(async () => {
@@ -287,6 +299,12 @@ function withReasons(api: HostApi, logger: Logger): HostApi {
     },
   ]);
   return Object.fromEntries(wrapped) as HostApi;
+}
+
+// For when a stored key cannot be read, so an old error could show it.
+function withoutErrorText(event: ChatEvent): ChatEvent {
+  if (event.type !== "error") return event;
+  return { ...event, body: { message: "This error is hidden until the Keychain can be read." } };
 }
 
 function redactAll(value: unknown, redact: (text: string) => string): unknown {

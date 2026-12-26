@@ -51,7 +51,8 @@ export type ServerOptions = {
 export type Server = {
   push(push: Push): void;
   // Asks the shell to use the Keychain. Resolves to the stored key for "get", if there is one.
-  keychain(operation: KeychainOperation): Promise<string | undefined>;
+  // Aborting the signal rejects the request and forgets it, so a late reply is ignored.
+  keychain(operation: KeychainOperation, signal?: AbortSignal): Promise<string | undefined>;
 };
 
 type Check = (value: unknown) => boolean;
@@ -234,11 +235,15 @@ export function serve({ api, input, output, onShutdown }: ServerOptions): Server
         push.type === "event_added" ? { ...push, event: withoutRaw(push.event) } : push;
       write({ kind: "push", ...shown });
     },
-    keychain(operation) {
+    keychain(operation, signal) {
       if (closed) return Promise.reject(new Error("the shell is gone"));
       const id = `keychain-${++keychainCount}`;
       return new Promise((resolve, reject) => {
         waiting.set(id, { resolve, reject });
+        const giveUp = () => {
+          if (waiting.delete(id)) reject(new Error("the Keychain request was given up"));
+        };
+        signal?.addEventListener("abort", giveUp, { once: true });
         write({ ...operation, kind: "keychain_request", id });
       });
     },

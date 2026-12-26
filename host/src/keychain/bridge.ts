@@ -3,8 +3,12 @@ import type { Provider } from "../adapters/contract.js";
 import type { KeychainOperation } from "../protocol/types.js";
 import { KeychainError, type Keychain } from "./keychain.js";
 
-// Sends one keychain_request and resolves with the shell's reply.
-export type AskShell = (operation: KeychainOperation) => Promise<string | undefined>;
+// Sends one keychain_request and resolves with the shell's reply. The signal aborts when the bridge
+// gives up, so that nothing goes on waiting for it.
+export type AskShell = (
+  operation: KeychainOperation,
+  signal: AbortSignal,
+) => Promise<string | undefined>;
 
 // Long enough for the user to answer a macOS prompt.
 const TIMEOUT_MS = 60_000;
@@ -31,12 +35,16 @@ export class KeychainBridge implements Keychain {
   }
 
   async #request(operation: KeychainOperation): Promise<string | undefined> {
+    const controller = new AbortController();
     let timer: NodeJS.Timeout | undefined;
     const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error("no reply")), this.#timeoutMs);
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(new Error("no reply"));
+      }, this.#timeoutMs);
     });
     try {
-      return await Promise.race([this.#ask(operation), timeout]);
+      return await Promise.race([this.#ask(operation, controller.signal), timeout]);
     } catch {
       // The protocol does not say why the shell failed, and no text is passed on.
       throw new KeychainError("unavailable");

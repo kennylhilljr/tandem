@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { devNull, tmpdir } from "node:os";
 import { join } from "node:path";
-import { PassThrough } from "node:stream";
+import { PassThrough, type Readable, type Writable } from "node:stream";
 import { vi } from "vitest";
 import type { Provider } from "../../src/adapters/contract.js";
 import { createHost, type Host, type HostOptions } from "../../src/host.js";
@@ -57,35 +57,13 @@ export function makeFolder() {
   return { folder, repo, data, remove };
 }
 
+export type Client = ReturnType<typeof connect>;
 export type Running = ReturnType<typeof startHost>;
 
-export function startHost(dataFolder: string, options: Partial<HostOptions> = {}) {
-  const input = new PassThrough();
-  const output = new PassThrough();
-  const keychain = new FakeKeychain();
-  const fakes = {} as Record<Provider, FakeAdapter>;
-  const exit = vi.fn();
+// The UI's side of the protocol.
+export function connect(input: Writable, output: Readable) {
   let written = "";
   output.on("data", (chunk: Buffer) => (written += chunk.toString("utf8")));
-  const host: Host = createHost({
-    dataFolder,
-    keychain,
-    input,
-    output,
-    exit,
-    adapters: ({ supplierFor }) => {
-      fakes.claude = new FakeAdapter("claude", { keySupplier: supplierFor("claude") });
-      fakes.codex = new FakeAdapter("codex", { keySupplier: supplierFor("codex") });
-      return {
-        adapters: new Map([
-          ["claude", fakes.claude],
-          ["codex", fakes.codex],
-        ]),
-        shared: { mcpServers: [] },
-      };
-    },
-    ...options,
-  });
 
   const messages = () =>
     written
@@ -109,12 +87,6 @@ export function startHost(dataFolder: string, options: Partial<HostOptions> = {}
   }
 
   return {
-    host,
-    input,
-    output,
-    keychain,
-    fakes,
-    exit,
     messages,
     send,
     written: () => written,
@@ -130,8 +102,38 @@ export function startHost(dataFolder: string, options: Partial<HostOptions> = {}
   };
 }
 
+export function startHost(dataFolder: string, options: Partial<HostOptions> = {}) {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const keychain = new FakeKeychain();
+  const fakes = {} as Record<Provider, FakeAdapter>;
+  const exit = vi.fn();
+  const client = connect(input, output);
+  const host: Host = createHost({
+    dataFolder,
+    keychain,
+    input,
+    output,
+    exit,
+    adapters: ({ supplierFor }) => {
+      fakes.claude = new FakeAdapter("claude", { keySupplier: supplierFor("claude") });
+      fakes.codex = new FakeAdapter("codex", { keySupplier: supplierFor("codex") });
+      return {
+        adapters: new Map([
+          ["claude", fakes.claude],
+          ["codex", fakes.codex],
+        ]),
+        shared: { mcpServers: [] },
+      };
+    },
+    ...options,
+  });
+
+  return { ...client, host, input, output, keychain, fakes, exit };
+}
+
 // Waits until the chat has the status, and returns what the UI would load.
-export function reaches(running: Running, chatId: string, status: string) {
+export function reaches(running: Client, chatId: string, status: string) {
   return vi.waitFor(
     async () => {
       const detail = await running.call("chats.get", { chatId });

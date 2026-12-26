@@ -1,13 +1,20 @@
-import { chmodSync, mkdirSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { chmodSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { PassThrough } from "node:stream";
+import { fileURLToPath } from "node:url";
+import ts from "typescript";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Provider } from "../../src/adapters/contract.js";
 import { createAdapters } from "../../src/adapters/registry.js";
 import { KeychainBridge } from "../../src/keychain/bridge.js";
 import { KeychainError } from "../../src/keychain/keychain.js";
 import { dataFolder, makeDataFolder } from "../../src/main.js";
+import { serve } from "../../src/protocol/server.js";
+import type { ChatEvent, HostApi } from "../../src/protocol/types.js";
 import { createGate } from "../fakes/fake-adapter.js";
-import { makeFolder, reaches, say, startHost, type Running } from "./harness.js";
+import { connect, makeFolder, reaches, say, startHost, type Client, type Running } from "./harness.js";
 
 // The real modules stay in use, so git works, and every start of a process is counted.
 const { spawned, queried } = vi.hoisted(() => ({
@@ -38,13 +45,39 @@ function start(options: Parameters<typeof startHost>[1] = {}): Running {
   return running;
 }
 
-async function newChat(running: Running, provider: Provider = "claude", title?: string) {
+async function newChat(running: Client, provider: Provider = "claude", title?: string) {
   const project = await running.call("projects.add", { repoPath: folder.repo });
   return running.call("chats.create", {
     projectId: project.id,
     provider,
     ...(title === undefined ? {} : { title }),
   });
+}
+
+// Compiles the host and the fakes into the temporary folder, because Node cannot run them as they
+// are. Returns the path of crash-child.
+function compileChild(): string {
+  const root = fileURLToPath(new URL("../../", import.meta.url));
+  const out = join(folder.folder, "compiled");
+  const compilerOptions = {
+    module: ts.ModuleKind.ESNext,
+    target: ts.ScriptTarget.ES2023,
+    verbatimModuleSyntax: true,
+  };
+  for (const part of ["src", "test/fakes", "test/host/crash-child.ts"]) {
+    const path = join(root, part);
+    const files = part.endsWith(".ts")
+      ? [part]
+      : readdirSync(path, { recursive: true, encoding: "utf8" }).map((file) => join(part, file));
+    for (const file of files.filter((name) => name.endsWith(".ts"))) {
+      const target = join(out, file.replace(/\.ts$/, ".js"));
+      const source = readFileSync(join(root, file), "utf8");
+      mkdirSync(dirname(target), { recursive: true });
+      writeFileSync(target, ts.transpileModule(source, { compilerOptions }).outputText);
+    }
+  }
+  writeFileSync(join(out, "package.json"), '{"type":"module"}');
+  return join(out, "test/host/crash-child.js");
 }
 
 beforeEach(() => {
@@ -195,17 +228,12 @@ describe("host requests", () => {
     expect(await running.refused("keys.status", {})).toMatchObject({ reason: "keychain_failed" });
   });
 
-  it("still runs a chat when the Keychain cannot be read", async () => {
+  it("says so when a chat's provider has no adapter", async () => {
     const running = start({
-      adapters: () => ({
-        adapters: new Map(),
-        shared: { mcpServers: [] },
-      }),
+      adapters: () => ({ adapters: new Map(), shared: { mcpServers: [] } }),
     });
-    running.keychain.fail("get", new KeychainError("denied"));
     const { id } = await newChat(running);
 
-    // The request got past the Keychain and as far as the missing adapter.
     expect(await running.refused("chats.send", { chatId: id, text: "hello" })).toMatchObject({
       reason: "provider_failed",
     });
@@ -213,31 +241,42 @@ describe("host requests", () => {
 });
 
 describe("host restart", () => {
-  it("keeps committed events, marks the chat interrupted and takes a new message", async () => {
-    const first = start();
-    const { id, projectId } = await newChat(first);
-    const gate = createGate();
-    first.fakes.claude.script({ steps: [say("before the crash"), { wait: gate }] });
-    await first.call("chats.send", { chatId: id, text: "hello" });
-    await gate.reached;
-    const before = await vi.waitFor(async () => {
-      const { events } = await first.call("chats.get", { chatId: id });
-      expect(events).toHaveLength(2);
-      return events;
+  it("keeps committed events after a crash and takes a new message", { timeout: 30_000 }, async () => {
+    const child = spawn(process.execPath, [compileChild(), folder.data], {
+      stdio: ["pipe", "pipe", "inherit"],
     });
+    const exited = once(child, "exit");
+    let before: ChatEvent[];
+    let chatId: string;
+    let projectId: string;
+    try {
+      const first = connect(child.stdin, child.stdout);
+      ({ id: chatId, projectId } = await newChat(first));
+      await first.call("chats.send", { chatId, text: "hello" });
+      before = await vi.waitFor(async () => {
+        const { chat, events } = await first.call("chats.get", { chatId });
+        expect(chat.status).toBe("running");
+        expect(events.map((event) => event.type)).toEqual(["user_message", "message_done"]);
+        return events;
+      });
+    } finally {
+      child.kill("SIGKILL");
+    }
+    expect(await exited).toEqual([null, "SIGKILL"]);
+    // Nothing was closed: the events are still in the WAL file.
+    expect(statSync(join(folder.data, "tandem.db-wal")).size).toBeGreaterThan(0);
 
-    // The first host is left as it is: nothing is closed or interrupted.
     const second = start();
-    const { chat, events } = await second.call("chats.get", { chatId: id });
+    const { chat, events } = await second.call("chats.get", { chatId });
 
     expect(chat.status).toBe("interrupted");
     expect(events.slice(0, 2)).toEqual(before);
     expect(events.slice(2).map((event) => event.type)).toEqual(["turn_interrupted"]);
-    expect(await second.call("chats.list", { projectId })).toMatchObject([{ id }]);
+    expect(await second.call("chats.list", { projectId })).toMatchObject([{ id: chatId }]);
 
     second.fakes.claude.script({ steps: [say("after")] });
-    await second.call("chats.send", { chatId: id, text: "again" });
-    const after = await reaches(second, id, "idle");
+    await second.call("chats.send", { chatId, text: "again" });
+    const after = await reaches(second, chatId, "idle");
     expect(after.events.slice(3).map((event) => event.type)).toEqual([
       "user_message",
       "message_done",
@@ -358,11 +397,40 @@ describe("Keychain bridge", () => {
     expect(await bridge.set("claude", "sk-two")).toBeUndefined();
     expect(await bridge.remove("codex")).toBeUndefined();
 
+    const signal = expect.any(AbortSignal);
     expect(ask.mock.calls).toEqual([
-      [{ action: "get", provider: "claude" }],
-      [{ action: "set", provider: "claude", key: "sk-two" }],
-      [{ action: "delete", provider: "codex" }],
+      [{ action: "get", provider: "claude" }, signal],
+      [{ action: "set", provider: "claude", key: "sk-two" }, signal],
+      [{ action: "delete", provider: "codex" }, signal],
     ]);
+  });
+
+  it("TDM-SEC-001 leaves nothing waiting in the server after a timeout", async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const shell = connect(input, output);
+    const server = serve({ api: {} as HostApi, input, output, onShutdown: () => {} });
+    const inServer: Promise<unknown>[] = [];
+    const bridge = new KeychainBridge((operation, signal) => {
+      const request = server.keychain(operation, signal);
+      inServer.push(request);
+      return request;
+    }, 10);
+
+    for (let i = 0; i < 3; i += 1) {
+      await expect(bridge.get("claude")).rejects.toEqual(new KeychainError("unavailable"));
+    }
+    // The server gave up on each of them too, without a reply and without closing.
+    const results = await Promise.allSettled(inServer);
+    expect(results.map(({ status }) => status)).toEqual(["rejected", "rejected", "rejected"]);
+
+    const late = shell.messages();
+    for (const { id } of late) shell.send({ kind: "keychain_response", id, ok: true, key: "late" });
+    const next = server.keychain({ action: "get", provider: "claude" });
+    const id = shell.messages().at(-1).id;
+    shell.send({ kind: "keychain_response", id, ok: true, key: "sk-two" });
+    expect(await next).toBe("sk-two");
+    expect(shell.messages()).toHaveLength(4);
   });
 
   it("gives up after the timeout, and hides why the shell failed", async () => {
