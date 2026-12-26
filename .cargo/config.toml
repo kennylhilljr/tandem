@@ -1,0 +1,7 @@
+# Only for an x86_64 Rust toolchain on macOS. See tools/native/cc.
+[target.x86_64-apple-darwin]
+linker = "tools/native/cc"
+
+[env]
+CC_x86_64_apple_darwin = { value = "tools/native/cc", relative = true }
+AR_x86_64_apple_darwin = { value = "tools/native/ar", relative = true }

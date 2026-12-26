@@ -9,3 +9,4 @@
 - A built app carries `host/dist`, `host/package.json` and the Claude Agent SDK package. It does not carry the SDK's native Claude Code program (about 340 MB, one per processor type), so Claude turns do not work in a built app yet. Packaging it is left to a later issue.
 - A development build leaves the resources out, so that `cargo test` works before the host is built.
 - The window shows only a failed host. It shows nothing while the host is starting or ready.
+- `.cargo/config.toml` starts the C compiler and archiver through `tools/native` for the x86_64 macOS target, so a plain `cargo test` from the repository also links with an x86_64 Rust toolchain on Apple silicon. This replaces the statement in `docs/decisions.md` that the workaround covers `tools/ci.sh` only. `tools/ci.sh` keeps its own copy, which takes precedence there. Other targets are not affected.
