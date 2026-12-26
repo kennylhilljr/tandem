@@ -1,8 +1,13 @@
 {
-  "name": "host",
+  "name": "@tandem/host",
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "exports": {
+    "./protocol": {
+      "types": "./src/protocol/types.ts"
+    }
+  },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
     "build": "tsc -p tsconfig.build.json",
