@@ -66,20 +66,25 @@ export function followChat(
     do {
       again = false;
       const before = merged.unbroken;
+      const hadGap = gap();
+      // A gap that pushes opened after this request was made may be missing from its answer.
+      const newGap = () => !hadGap && gap();
       try {
         const detail = await source["chats.get"]({ chatId });
         if (closed) return;
+        const missed = newGap();
         segments = detail.segments;
         merged = mergeEvents(merged.events, detail.events);
         emit();
         if (newSegment()) again = true;
         if (gap()) {
-          // Another load can help only while each one gets further.
-          if (merged.unbroken > before) again = true;
+          // Otherwise another load can help only while each one gets further.
+          if (missed || merged.unbroken > before) again = true;
           else if (!again) onError(new Error("Part of this chat could not be loaded."));
         }
       } catch (error) {
         if (closed) return;
+        if (newGap()) again = true;
         onError(error);
       }
     } while (again && !closed);

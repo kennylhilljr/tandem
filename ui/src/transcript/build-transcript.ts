@@ -86,15 +86,11 @@ export function buildTranscript(
     return item;
   }
 
-  function stopTools(): void {
+  // A request left open when its turn is over was cancelled with it, as after a restart.
+  function endTurn(): void {
     for (const item of tools.values()) {
       if (item.status === "running") item.status = "stopped";
     }
-  }
-
-  // A request left open when its turn is over was cancelled with it, as after a restart.
-  function endTurn(): void {
-    stopTools();
     for (const item of approvals.values()) item.answer ??= "cancel";
     for (const item of messages.values()) item.done = true;
     messages.clear();
@@ -159,8 +155,7 @@ export function buildTranscript(
         break;
       case "error":
         // Not always the end of the turn: a refused stop is an error too, and the turn goes on.
-        // A later tool_finished replaces "stopped".
-        stopTools();
+        // So nothing is closed here.
         add(event, { kind: "error", message: event.body.message });
         break;
       case "provider_moved":

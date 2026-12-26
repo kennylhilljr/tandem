@@ -138,6 +138,53 @@ describe("Tauri transport", () => {
     tauri.invoke.mockReset().mockResolvedValue(undefined);
   });
 
+  // Registers the message listener only when `register` is called.
+  function delayed() {
+    let register!: () => void;
+    const registered = new Promise<void>((resolve) => {
+      register = resolve;
+    });
+    tauri.listen.mockImplementation(async (name, handler) => {
+      if (name === "host-message") await registered;
+      tauri.handlers.set(name, handler);
+      return () => {};
+    });
+    return { client: new HostClient(tauriTransport()), register };
+  }
+
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  it("never sends a request that was still waiting when the client closed", async () => {
+    const { client, register } = delayed();
+    const result = client["chats.send"]({ chatId: "c", text: "t" });
+    const rejected = expect(result).rejects.toBeInstanceOf(HostStoppedError);
+
+    client.close();
+    register();
+    await settle();
+
+    await rejected;
+    expect(tauri.invoke).not.toHaveBeenCalled();
+  });
+
+  it("never sends a request that was waiting when the host stopped, even once ready", async () => {
+    const { client, register } = delayed();
+    const old = client["chats.send"]({ chatId: "c", text: "old" });
+    const rejected = expect(old).rejects.toBeInstanceOf(HostStoppedError);
+    await settle();
+
+    tauri.handlers.get("host-status")?.({ payload: "stopped" });
+    tauri.handlers.get("host-status")?.({ payload: "ready" });
+    void client["chats.send"]({ chatId: "c", text: "new" });
+    register();
+    await settle();
+
+    await rejected;
+    expect(tauri.invoke.mock.calls).toMatchObject([
+      ["host_send", { message: { params: { text: "new" } } }],
+    ]);
+  });
+
   it("listens before it sends, and uses host_send and the two events", async () => {
     const order: string[] = [];
     const unlisten = vi.fn();

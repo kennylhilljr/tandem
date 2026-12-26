@@ -115,11 +115,24 @@ describe("buildTranscript", () => {
     ]);
   });
 
-  it("keeps a request open after an error that does not end the turn", () => {
+  it("keeps tools and requests open after an error that does not end the turn", () => {
+    host.store(chatId, "tool_started", { toolId: "t", name: "shell", input: null });
     host.store(chatId, "approval_requested", { requestId: "r", kind: "file_change", paths: [] });
     host.store(chatId, "error", { message: "could not stop" });
 
-    expect(buildTranscript(host.events)).toMatchObject([{ answer: null }, { kind: "error" }]);
+    expect(buildTranscript(host.events)).toMatchObject([
+      { status: "running" },
+      { answer: null },
+      { kind: "error" },
+    ]);
+
+    host.store(chatId, "turn_done", { status: "completed" });
+
+    expect(buildTranscript(host.events)).toMatchObject([
+      { status: "stopped" },
+      { answer: "cancel" },
+      { kind: "error" },
+    ]);
   });
 
   it("shows an unknown event type as a neutral line", () => {
@@ -199,6 +212,44 @@ describe("following a chat", () => {
 
     expect(texts(view.items)).toEqual(["abc"]);
     expect(loads()).toBe(2);
+  });
+
+  it("asks again when a gap opens after a reload was requested", async () => {
+    say("a");
+    const { view } = follow();
+    await settle();
+
+    host.hold();
+    host.ready();
+    await settle();
+    // The held answer holds only the first event.
+    host.store(chatId, "message_delta", { messageId: "m1", text: "b" });
+    say("c");
+    host.release();
+    await settle();
+
+    expect(texts(view.items)).toEqual(["abc"]);
+    expect(loads()).toBe(3);
+    expect(view.errors).toEqual([]);
+  });
+
+  it("asks again when a gap opens during a reload that then fails", async () => {
+    say("a");
+    const { view } = follow();
+    await settle();
+
+    host.fail("chats.get", { code: "internal", message: "chats.get failed" });
+    host.hold();
+    host.ready();
+    await settle();
+    host.store(chatId, "message_delta", { messageId: "m1", text: "b" });
+    say("c");
+    host.release();
+    await settle();
+
+    // One fresh request, and no more after it fails too.
+    expect(loads()).toBe(3);
+    expect(view.errors).toHaveLength(2);
   });
 
   it("stops reloading and reports a gap the host cannot fill", async () => {
