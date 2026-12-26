@@ -7,3 +7,4 @@
 - A call the host has given up on is still carried out once the user answers the prompt. Its reply is ignored by the host.
 - A reply goes only to the host process that asked. Each host counts its request ids from 1, so a restarted host could otherwise take a late reply for its own.
 - A stored key that is not valid UTF-8 is reported as `unavailable`.
+- `host/vitest.config.ts` gives a poll 15 seconds and a test 30 seconds. Many host tests run real git, and the default poll limit of 1 second failed a check on a busy machine. No assertion changed.
