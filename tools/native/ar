@@ -1,0 +1,7 @@
+#!/bin/sh
+# Used by .cargo/config.toml. An x86_64 Rust toolchain on Apple silicon starts ar as x86_64, which
+# arm64-only Command Line Tools cannot run, so there it is started natively.
+if [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ]; then
+  exec arch -arm64 /usr/bin/ar "$@"
+fi
+exec /usr/bin/ar "$@"
