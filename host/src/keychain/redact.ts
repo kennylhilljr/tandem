@@ -18,19 +18,44 @@ function codeEnd(text: string, at: number, char: string): number | undefined {
   return undefined;
 }
 
-// Where one character can end, as it is or escaped, preferred end first. A run before this character
-// already took its backslashes, and spare tells whether it left one to escape this character.
-function charEnds(text: string, start: number, char: string, index: number, spare: boolean) {
+const CODE_BEFORE = /\\(?:u005c|x5c)$/i;
+
+// Whether the backslashes that end here, plain or as codes, can stand for this many of the key and
+// still leave one to escape the next character. Decodes them one level at a time, because a pair of
+// backslashes is one character and not an escape.
+function leavesEscape(text: string, end: number, keyCount: number): boolean {
+  let start = end;
+  for (;;) {
+    if (text[start - 1] === "\\") start -= 1;
+    else {
+      const code = CODE_BEFORE.exec(text.slice(Math.max(0, start - 6), start));
+      if (!code) break;
+      start -= code[0].length;
+    }
+  }
+  const decode = (run: string) => run.replace(/\\(?:\\|u005c|x5c)/gi, "\\");
+  let run = text.slice(start, end);
+  while (run !== "" && trailingBackslashes(run) % 2 === 0) run = decode(run);
+  // The last backslash is the one that escapes.
+  return decode(run.slice(0, -1)).split("\\").length - 1 >= keyCount;
+}
+
+// Where one character can end, as it is or escaped, preferred end first.
+function charEnds(key: string, text: string, { index, at: start }: Place): number[] {
+  const char = key.charAt(index);
   let at = start;
   while (text[at] === "\\") at += 1;
   const ends: number[] = [];
-  if (spare || at > start) {
-    // The code comes first: "\u0075" is one character, not an escaped "u" and four digits.
-    const code = codeEnd(text, at, char);
-    if (code !== undefined) ends.push(code);
-    // The short escapes, such as \n.
-    const json = JSON.stringify(char).slice(1, -1);
-    if (/^\\[a-z]$/.test(json) && text[at] === json[1]) ends.push(at + 1);
+  // The code comes first: "\u0075" is one character, not an escaped "u" and four digits.
+  const code = codeEnd(text, at, char);
+  if (code !== undefined) ends.push(code);
+  // The short escapes, such as \n.
+  const json = JSON.stringify(char).slice(1, -1);
+  if (/^\\[a-z]$/.test(json) && text[at] === json[1]) ends.push(at + 1);
+  // Both need a backslash. A run before this character already took its own, so ask if one is left.
+  if (ends.length > 0 && at === start) {
+    const keyCount = trailingBackslashes(key, 0, index);
+    if (keyCount === 0 || !leavesEscape(text, at, keyCount)) ends.length = 0;
   }
   // Backslashes before the key belong to it only if its first character is one that gets escaped.
   const mayFollow = at === start || index > 0 || /["'`/]/.test(char);
@@ -38,37 +63,26 @@ function charEnds(text: string, start: number, char: string, index: number, spar
   return ends;
 }
 
-// How many characters of the key are matched, and how far into the text that reached. After a run of
-// backslashes, spare tells whether the text had one left that can escape the next character.
-type Place = { index: number; at: number; spare: boolean };
+// How many characters of the key are matched, and how far into the text that reached.
+type Place = { index: number; at: number };
 
 // The places that can follow this one, preferred place first. Escaping can lengthen a run of
 // backslashes or write some as codes. Each one in the key still needs at least one in the text, also
 // when it is a code.
-function nextPlaces(key: string, text: string, { index, at, spare }: Place): Place[] {
+function nextPlaces(key: string, text: string, place: Place): Place[] {
+  const { index, at } = place;
   if (text[at] === "\\" && (key[index - 1] === "\\" || key[index] === "\\")) {
     let next = index;
     let end = at;
     for (; text[end] === "\\"; end += 1) if (key[next] === "\\") next += 1;
-    const length = end - at;
-    const used = next - index;
-    // Escaping writes each backslash of the key as two, so only one more than that is spare.
-    const places = [{ index: next, at: end, spare: spare || length > 2 * used }];
-    // The last backslash can start a code for a backslash. That code is spare only if the run still
-    // is after decoding, which halves it.
+    const places = [{ index: next, at: end }];
+    // The last backslash can start a code for a backslash.
     const code = codeEnd(text, end, "\\");
-    if (code !== undefined) {
-      places.unshift({ index: next, at: code, spare: spare || length > 4 * used });
-    }
+    if (code !== undefined) places.unshift({ index: next, at: code });
     return places;
   }
-  const char = key[index];
-  if (char === undefined || char === "\\") return [];
-  return charEnds(text, at, char, index, spare).map((end) => ({
-    index: index + 1,
-    at: end,
-    spare: false,
-  }));
+  if (index === key.length || key[index] === "\\") return [];
+  return charEnds(key, text, place).map((end) => ({ index: index + 1, at: end }));
 }
 
 // Keeps the memory for a huge text small.
@@ -86,10 +100,10 @@ function matchEnd(
   type Step = { place: Place; id: number; from?: Step };
   const stepTo = (place: Place, from?: Step): Step => ({
     place,
-    id: (place.at * (key.length + 1) + place.index) * 2 + Number(place.spare),
+    id: place.at * (key.length + 1) + place.index,
     ...(from && { from }),
   });
-  const open = [stepTo({ index: 0, at: start, spare: false })];
+  const open = [stepTo({ index: 0, at: start })];
   for (let step = open.pop(); step; step = open.pop()) {
     let end = ends.get(step.id);
     if (end === undefined) {

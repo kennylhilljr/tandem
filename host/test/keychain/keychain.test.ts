@@ -286,6 +286,9 @@ describe("createRedactor (TDM-SEC-001)", () => {
     ["a nested code for the backslash", String.raw`sk\x5c`, String.raw`sk\\u005cu00785c`],
     ["the only backslash", String.raw`sk\x5c`, String.raw`sk\u00785c`],
     ["an escaped backslash", String.raw`sk\x5c`, String.raw`sk\\u00785c`],
+    ["two codes", String.raw`sk\x5c`, String.raw`sk\u005c\u005cu00785c`],
+    ["a code and an escaped backslash", String.raw`sk\x5c`, String.raw`sk\u005c\\u00785c`],
+    ["an escaped backslash and a code", String.raw`sk\x5c`, String.raw`sk\\\u005cu00785c`],
     ["a code, before a short escape", "sk\\\nz", String.raw`sk\u005cnz`],
   ])("does not read plain text as an escape after %s", (_name, key, text) => {
     const { redact } = createRedactor([key]);
@@ -303,6 +306,27 @@ describe("createRedactor (TDM-SEC-001)", () => {
   ])("hides a key with an escaped character after a backslash: %s", (_name, text) => {
     const { redact } = createRedactor([String.raw`sk\x5c`]);
     expect(redact(`<${text}>`)).toBe("<[redacted]>");
+  });
+
+  it("agrees with decoding for every short mix of plain and encoded backslashes", () => {
+    const key = String.raw`sk\x5c`;
+    const { redact } = createRedactor([key]);
+    const decode = (text: string) =>
+      text.replace(/\\(?:u00([0-9a-f]{2})|x([0-9a-f]{2})|\\)/g, (_all, code, hex) =>
+        code || hex ? String.fromCharCode(parseInt(code ?? hex, 16)) : "\\",
+      );
+    // The key, whose backslash escaping may have lengthened or written as codes.
+    const hidden = /sk(?:\\|\\u005c)+x5c/;
+    let runs = [""];
+    for (let length = 1; length <= 7; length += 1) {
+      runs = runs.flatMap((run) => [`${run}\\`, String.raw`${run}\u005c`]);
+      for (const run of runs) {
+        const text = `sk${run}u00785c`;
+        let decoded = text;
+        while (decode(decoded) !== decoded && !hidden.test(decoded)) decoded = decode(decoded);
+        expect(redact(text)).toBe(hidden.test(decoded) ? "[redacted]" : text);
+      }
+    }
   });
 
   it("stays fast on long runs of backslashes", () => {
@@ -344,6 +368,9 @@ describe("createRedactor (TDM-SEC-001)", () => {
     const started = performance.now();
     expect(redact(text)).toBe(text);
     expect(redact(`${text}b`)).toBe("[redacted]");
+    // Only the decoding of the whole run can tell whether this is an escaped "b".
+    redact(String.raw`${text}\u0062`);
+    redact(`${text}u0062`);
     expect(performance.now() - started).toBeLessThan(1_000);
   });
 
