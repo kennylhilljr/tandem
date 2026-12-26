@@ -19,7 +19,6 @@ body {
   height: 100vh;
 }
 
-.sidebar-slot:empty,
 .composer-toggle:empty {
   display: none;
 }
@@ -130,6 +129,7 @@ pre {
 }
 
 textarea,
+input,
 button {
   font: inherit;
 }
@@ -140,4 +140,127 @@ textarea {
 
 button {
   padding: 0.25rem 1rem;
+}
+
+.sidebar {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  width: 16rem;
+  overflow-y: auto;
+  border-right: 1px solid var(--line);
+  background: var(--panel);
+}
+
+.projects,
+.chats {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0 0.75rem 0.75rem;
+}
+
+.sidebar h2 {
+  margin: 0.5rem 0 0;
+  font-size: 0.9rem;
+}
+
+.sidebar ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.sidebar form,
+.sidebar label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.list-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.filter {
+  display: flex;
+  gap: 0.75rem;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.sidebar .filter label {
+  flex-direction: row;
+  align-items: center;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  width: 100%;
+  padding: 0.25rem 0.5rem;
+  border: 1px solid transparent;
+  border-radius: 0.5rem;
+  background: none;
+  color: inherit;
+  text-align: left;
+}
+
+.row[aria-current] {
+  border-color: var(--quiet);
+  font-weight: 600;
+}
+
+.row-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.row .badge {
+  flex-shrink: 0;
+  font-weight: normal;
+}
+
+.mark {
+  display: inline-block;
+  margin-left: 0.25rem;
+}
+
+.mark.running {
+  animation: pulse 1s ease-in-out infinite alternate;
+}
+
+.mark.waiting {
+  padding: 0 0.3rem;
+  border: 1px solid currentColor;
+  border-radius: 0.2rem;
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+@keyframes pulse {
+  to {
+    opacity: 0.3;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mark.running {
+    animation: none;
+  }
+}
+
+.visually-hidden {
+  position: absolute;
+  overflow: hidden;
+  width: 1px;
+  height: 1px;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
