@@ -11,6 +11,19 @@ export function tauriTransport(): Transport {
   let generation = 0;
   // Whether the host is known to have run. Until then "starting" is the first start, not a restart.
   let ran = false;
+  // Set by the first status event, which is newer than any answer from `host_status`, and on close.
+  let informed = false;
+
+  // The host may have become ready before this window listened.
+  async function catchUp(): Promise<void> {
+    if (informed) return;
+    try {
+      const { state } = await invoke<ShellStatus>("host_status");
+      if (!informed && state === "ready") ran = true;
+    } catch {
+      // The events still tell.
+    }
+  }
 
   return {
     listen(listeners) {
@@ -20,6 +33,7 @@ export function tauriTransport(): Transport {
           listeners.message(parse(payload));
         }),
         listen<ShellStatus>("host-status", ({ payload: { state } }) => {
+          informed = true;
           if (state === "ready") {
             ran = true;
             listeners.status("ready");
@@ -31,10 +45,11 @@ export function tauriTransport(): Transport {
           }
         }),
       ];
-      listening = Promise.all(subscriptions);
+      listening = Promise.all(subscriptions).then(catchUp);
       // `send` reports a failure to listen.
       listening.catch(() => {});
       return () => {
+        informed = true;
         generation += 1;
         for (const subscription of subscriptions) {
           void subscription.then((unlisten) => unlisten()).catch(() => {});
@@ -42,7 +57,8 @@ export function tauriTransport(): Transport {
       };
     },
     async send(message) {
-      // A response that arrives before the listener is in place would be lost.
+      // A response that arrives before the listener is in place would be lost. A restart can
+      // only be told from the first start once the status is known, so that is waited for too.
       const queued = generation;
       await listening;
       if (queued !== generation) throw new Error("The request was dropped before it was sent.");

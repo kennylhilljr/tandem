@@ -221,6 +221,68 @@ describe("Tauri transport", () => {
     expect(statuses).toEqual(["stopped"]);
   });
 
+  // Answers `host_status` with the given promise. The window misses every earlier event.
+  function late(answer: Promise<unknown>) {
+    tauri.listen.mockImplementation(async (name, handler) => {
+      tauri.handlers.set(name, handler);
+      return () => {};
+    });
+    tauri.invoke.mockImplementation(async (command) =>
+      command === "host_status" ? answer : undefined,
+    );
+    const client = new HostClient(tauriTransport());
+    const statuses: HostStatus[] = [];
+    client.onStatus((status) => statuses.push(status));
+    const report = (state: string) => tauri.handlers.get("host-status")?.({ payload: { state } });
+    const sent = () => tauri.invoke.mock.calls.filter(([command]) => command === "host_send");
+    return { client, statuses, report, sent };
+  }
+
+  it("rejects a request lost in a restart when the host was ready before the window", async () => {
+    const { client, statuses, report, sent } = late(Promise.resolve({ state: "ready" }));
+    let error: unknown;
+    client["projects.list"]({}).catch((reason) => (error = reason));
+    await settle();
+    expect(sent()).toHaveLength(1);
+
+    report("starting");
+    await settle();
+
+    expect(error).toBeInstanceOf(HostStoppedError);
+    report("ready");
+    expect(statuses).toEqual(["stopped", "ready"]);
+  });
+
+  it("holds requests until the first status is known, and keeps an event over it", async () => {
+    let answer!: (status: unknown) => void;
+    const { client, statuses, report, sent } = late(new Promise((resolve) => (answer = resolve)));
+    const failed = vi.fn();
+    client["projects.list"]({}).catch(failed);
+    await settle();
+    expect(tauri.invoke).toHaveBeenCalledWith("host_status");
+    expect(sent()).toHaveLength(0);
+
+    // The host stopped after the shell answered. The request was not sent yet, so it is not lost.
+    report("starting");
+    answer({ state: "ready" });
+    await settle();
+    expect(sent()).toHaveLength(1);
+
+    // The old answer must not make the host that is starting look like one that has run.
+    report("starting");
+    await settle();
+    expect(failed).not.toHaveBeenCalled();
+    expect(statuses).toEqual([]);
+  });
+
+  it("still sends when the shell cannot tell the status", async () => {
+    const { client, sent } = late(Promise.reject(new Error("no answer")));
+    void client["projects.list"]({});
+    await settle();
+
+    expect(sent()).toHaveLength(1);
+  });
+
   it("listens before it sends, and uses host_send and the two events", async () => {
     const order: string[] = [];
     const unlisten = vi.fn();
@@ -236,10 +298,10 @@ describe("Tauri transport", () => {
     const client = new HostClient(tauriTransport());
 
     const result = client["projects.list"]({});
-    await vi.waitFor(() => expect(tauri.invoke).toHaveBeenCalled());
+    await vi.waitFor(() => expect(order).toContain("host_send"));
 
-    expect(order).toEqual(["host-message", "host-status", "host_send"]);
-    const [, { line }] = tauri.invoke.mock.calls[0] as [string, { line: string }];
+    expect(order).toEqual(["host-message", "host-status", "host_status", "host_send"]);
+    const [, { line }] = tauri.invoke.mock.calls[1] as [string, { line: string }];
     const message = JSON.parse(line) as RequestMessage;
     expect(message).toMatchObject({ kind: "request", method: "projects.list", params: {} });
     tauri.handlers.get("host-message")?.({
