@@ -289,6 +289,16 @@ describe("createRedactor (TDM-SEC-001)", () => {
     ["two codes", String.raw`sk\x5c`, String.raw`sk\u005c\u005cu00785c`],
     ["a code and an escaped backslash", String.raw`sk\x5c`, String.raw`sk\u005c\\u00785c`],
     ["an escaped backslash and a code", String.raw`sk\x5c`, String.raw`sk\\\u005cu00785c`],
+    [
+      "four codes, in a key with a c before the backslash",
+      String.raw`skc\x5c`,
+      `skc${String.raw`\u005c`.repeat(4)}u00785c`,
+    ],
+    [
+      "three codes, of which the first ends like the key begins",
+      String.raw`c\x5c`,
+      `${String.raw`\u005c`.repeat(3)}u00785c`,
+    ],
     ["a code, before a short escape", "sk\\\nz", String.raw`sk\u005cnz`],
   ])("does not read plain text as an escape after %s", (_name, key, text) => {
     const { redact } = createRedactor([key]);
@@ -326,10 +336,13 @@ describe("createRedactor (TDM-SEC-001)", () => {
   });
 
   it.each([
-    ["inside the key", "sk"],
-    ["at the start of the key", ""],
-    ["after the last letter of a code", "c"],
-  ])("agrees with decoding for every short mix of backslashes %s", (_name, prefix) => {
+    ["inside the key", "sk", "sk"],
+    ["at the start of the key", "", ""],
+    ["after the last letter of a code", "c", "c"],
+    ["after a longer part that ends in the same letter", "skc", "skc"],
+    ["after the last two letters of a code", "5c", "5c"],
+    ["when only a code can hold the start of the key", "c", ""],
+  ])("agrees with decoding for every short mix of backslashes %s", (_name, prefix, before) => {
     const { redact } = createRedactor([String.raw`${prefix}\x5c`]);
     const decode = (text: string) =>
       text.replace(/\\(?:u00([0-9a-f]{2})|x([0-9a-f]{2})|\\)/g, (_all, code, hex) =>
@@ -343,11 +356,11 @@ describe("createRedactor (TDM-SEC-001)", () => {
     for (let length = 1; length <= 7; length += 1) {
       runs = runs.flatMap((run) => [`${run}\\`, String.raw`${run}\u005c`]);
       for (const run of runs) {
-        const text = `${prefix}${run}u00785c`;
+        const text = `${before}${run}u00785c`;
         // The key can begin at any of these.
         const starts = [...text].map((_char, at) => at).filter((at) => text.startsWith(prefix, at));
-        const expected = starts.some((at) => holdsKey(text.slice(at))) ? "[redacted]" : text;
-        expect(redact(text)).toBe(expected);
+        const holds = starts.some((at) => holdsKey(text.slice(at)));
+        expect(redact(text)).toBe(holds ? `${text.slice(0, starts[0])}[redacted]` : text);
       }
     }
   });
@@ -394,6 +407,7 @@ describe("createRedactor (TDM-SEC-001)", () => {
     // Only the decoding of the whole run can tell whether this is an escaped "b".
     redact(String.raw`${text}\u0062`);
     redact(`${text}u0062`);
+    createRedactor([String.raw`c\b`, String.raw`5c\b`]).redact(`${text}u0062`);
     expect(performance.now() - started).toBeLessThan(1_000);
   });
 

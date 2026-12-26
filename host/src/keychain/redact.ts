@@ -32,19 +32,59 @@ function leavesEscape(run: string, keyCount: number): boolean {
   return decodeBackslashes(rest.slice(0, -1)).split("\\").length - 1 >= keyCount;
 }
 
+// One key looked for in one text, with what is already known about it.
+type Search = {
+  key: string;
+  text: string;
+  // Where each place led, or undefined for nowhere, so that none is tried twice.
+  ends: Map<number, number | undefined>;
+  // Where the first characters of the key can end in the text, by how many they are.
+  prefixEnds: Map<number, Set<number>>;
+};
+
+// Whether a match can begin here. One that begins with backslashes begins at the first of them. This
+// also keeps a long run from being tried again at every position.
+function canStart(key: string, text: string, start: number): boolean {
+  return text[start] === "\\" ? text[start - 1] !== "\\" : text[start] === key[0];
+}
+
+function findPrefixEnds(search: Search, length: number): Set<number> {
+  const known = search.prefixEnds.get(length);
+  if (known) return known;
+  const { key, text } = search;
+  const reached = Array.from({ length: length + 1 }, () => new Set<number>());
+  for (let start = 0; start < text.length; start += 1) {
+    if (canStart(key, text, start)) reached[0]?.add(start);
+  }
+  for (const [index, places] of reached.slice(0, length).entries()) {
+    // This also visits the ones added on the way.
+    for (const at of places) {
+      for (const next of nextPlaces(search, { index, at })) reached[next.index]?.add(next.at);
+    }
+    places.clear();
+  }
+  const ends = reached[length] ?? new Set();
+  search.prefixEnds.set(length, ends);
+  return ends;
+}
+
 // Whether the character at this index of the key can be escaped here, when the key has backslashes
-// just before it. The run in the text can begin before the key does, so this tries each place where
-// the key's own backslashes can begin.
-function canEscapeAfterRun(key: string, text: string, index: number, end: number): boolean {
+// just before it. The run in the text can begin before the key's own backslashes do, so this tries
+// each place where those can begin.
+function canEscapeAfterRun(search: Search, index: number, end: number): boolean {
+  const { key, text } = search;
   const keyCount = trailingBackslashes(key, 0, index);
   if (keyCount === 0) return false;
-  const before = key[index - keyCount - 1];
+  const length = index - keyCount;
+  // Inside the run, the part of the key before its backslashes can only end with the "c" of a code.
+  const canEndInside = /c/i.test(key.charAt(length - 1));
   for (let start = end; ; ) {
     let previous = start;
     if (text[start - 1] === "\\") previous -= 1;
     else previous -= CODE_BEFORE.exec(text.slice(Math.max(0, start - 6), start))?.[0].length ?? 0;
-    // The character before can also be the "c" that ends a code.
-    const canBegin = previous === start || before === undefined || text[start - 1] === before;
+    const canBegin =
+      length === 0 ||
+      (canEndInside ? findPrefixEnds(search, length).has(start) : previous === start);
     if (canBegin && leavesEscape(text.slice(start, end), keyCount)) return true;
     if (previous === start) return false;
     start = previous;
@@ -52,7 +92,8 @@ function canEscapeAfterRun(key: string, text: string, index: number, end: number
 }
 
 // Where one character can end, as it is or escaped, preferred end first.
-function charEnds(key: string, text: string, { index, at: start }: Place): number[] {
+function charEnds(search: Search, { index, at: start }: Place): number[] {
+  const { key, text } = search;
   const char = key.charAt(index);
   let at = start;
   while (text[at] === "\\") at += 1;
@@ -64,7 +105,7 @@ function charEnds(key: string, text: string, { index, at: start }: Place): numbe
   const json = JSON.stringify(char).slice(1, -1);
   if (/^\\[a-z]$/.test(json) && text[at] === json[1]) ends.push(at + 1);
   // Both need a backslash. A run before this character already took its own, so ask if one is left.
-  if (ends.length > 0 && at === start && !canEscapeAfterRun(key, text, index, at)) ends.length = 0;
+  if (ends.length > 0 && at === start && !canEscapeAfterRun(search, index, at)) ends.length = 0;
   // Backslashes before the key belong to it only if its first character is one that gets escaped.
   const mayFollow = at === start || index > 0 || /["'`/]/.test(char);
   if (text[at] === char && mayFollow) ends.push(at + 1);
@@ -77,7 +118,8 @@ type Place = { index: number; at: number };
 // The places that can follow this one, preferred place first. Escaping can lengthen a run of
 // backslashes or write some as codes. Each one in the key still needs at least one in the text, also
 // when it is a code.
-function nextPlaces(key: string, text: string, place: Place): Place[] {
+function nextPlaces(search: Search, place: Place): Place[] {
+  const { key, text } = search;
   const { index, at } = place;
   if (text[at] === "\\" && (key[index - 1] === "\\" || key[index] === "\\")) {
     let next = index;
@@ -90,7 +132,7 @@ function nextPlaces(key: string, text: string, place: Place): Place[] {
     return places;
   }
   if (index === key.length || key[index] === "\\") return [];
-  return charEnds(key, text, place).map((end) => ({ index: index + 1, at: end }));
+  return charEnds(search, place).map((end) => ({ index: index + 1, at: end }));
 }
 
 // Keeps the memory for a huge text small.
@@ -98,13 +140,8 @@ const MAX_REMEMBERED = 1_000_000;
 
 // Finds where the key ends if it starts here, as it is or escaped by JSON or by Node's inspect,
 // however deeply nested. Each level of escaping only adds backslashes, so extra ones are accepted.
-// The map remembers where each place led, or undefined for nowhere, so that none is tried twice.
-function matchEnd(
-  key: string,
-  text: string,
-  start: number,
-  ends: Map<number, number | undefined>,
-): number | undefined {
+function matchEnd(search: Search, start: number): number | undefined {
+  const { key, ends } = search;
   type Step = { place: Place; id: number; from?: Step };
   const stepTo = (place: Place, from?: Step): Step => ({
     place,
@@ -116,7 +153,7 @@ function matchEnd(
     let end = ends.get(step.id);
     if (end === undefined) {
       if (ends.has(step.id)) continue;
-      const next = nextPlaces(key, text, step.place);
+      const next = nextPlaces(search, step.place);
       if (next.length > 0 || step.place.index < key.length) {
         // Only a choice, or a run that many starts share, can be reached again in many ways.
         if (next.length > 1 || key[step.place.index - 1] === "\\") {
@@ -162,13 +199,10 @@ type Span = { start: number; end: number };
 function findKey(key: string, text: string): Span[] {
   const spans: Span[] = [];
   const keyCount = trailingBackslashes(key);
-  const ends = new Map<number, number | undefined>();
+  const search: Search = { key, text, ends: new Map(), prefixEnds: new Map() };
   for (let start = 0; start < text.length; start += 1) {
-    if (text[start] !== key[0] && text[start] !== "\\") continue;
-    // A match that begins with backslashes begins at the first of them. This also keeps a long run
-    // from being tried again at every position.
-    if (text[start] === "\\" && text[start - 1] === "\\") continue;
-    let end = matchEnd(key, text, start, ends);
+    if (!canStart(key, text, start)) continue;
+    let end = matchEnd(search, start);
     if (end === undefined) continue;
     if (keyCount > 0 && text[end] === '"') {
       end -= quoteEscapeLength(keyCount, trailingBackslashes(text, start, end));
