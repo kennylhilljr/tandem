@@ -6,36 +6,109 @@ export type Redactor = {
   redact(text: string): string;
 };
 
-// Matches one character other than a backslash as it is, or as the part of an escape that follows
-// the backslashes.
-function characterPattern(char: string): { literal: string; escaped: string } {
-  const code = char.charCodeAt(0);
-  const hex = (width: number) =>
-    code
-      .toString(16)
-      .padStart(width, "0")
-      .replace(/[a-f]/g, (digit) => `[${digit}${digit.toUpperCase()}]`);
-  const escapes = [`u${hex(4)}`];
-  if (code < 0x100) escapes.push(`x${hex(2)}`);
-  // The short escapes, such as \n.
-  const json = JSON.stringify(char).slice(1, -1);
-  if (/^\\[a-z]$/.test(json)) escapes.push(json.slice(1));
-  return {
-    literal: char.replace(/[\^$.*+?()[\]{}|]/, "\\$&"),
-    escaped: `(?:${escapes.join("|")})`,
-  };
+// Where a code for the character ends, such as u0041 or x41, if one starts here.
+function codeEnd(text: string, at: number, char: string): number | undefined {
+  const hex = char.charCodeAt(0).toString(16);
+  for (const [letter, width] of [["u", 4], ["x", 2]] as const) {
+    const end = at + 1 + width;
+    if (text[at] === letter && text.slice(at + 1, end).toLowerCase() === hex.padStart(width, "0")) {
+      return end;
+    }
+  }
+  return undefined;
 }
 
-// A run of backslashes in the key. Codes for a backslash that the key itself holds count as part of
-// the run, so that there is only one way to match them.
-const KEY_RUN = /^\\(?:\\|u005[cC]|x5[cC])*/;
+// Where one character can end, as it is or escaped, preferred end first.
+function charEnds(text: string, start: number, char: string, index: number, afterRun: boolean) {
+  let at = start;
+  // The run before this character already took its backslashes.
+  while (!afterRun && text[at] === "\\") at += 1;
+  const ends: number[] = [];
+  if (afterRun || at > start) {
+    // The code comes first: "\u0075" is one character, not an escaped "u" and four digits.
+    const code = codeEnd(text, at, char);
+    if (code !== undefined) ends.push(code);
+    // The short escapes, such as \n.
+    const json = JSON.stringify(char).slice(1, -1);
+    if (/^\\[a-z]$/.test(json) && text[at] === json[1]) ends.push(at + 1);
+  }
+  // Backslashes before the key belong to it only if its first character is one that gets escaped.
+  const mayFollow = at === start || index > 0 || /["'`/]/.test(char);
+  if (text[at] === char && mayFollow) ends.push(at + 1);
+  return ends;
+}
 
-// Matches a run of backslashes in the key, which escaping can lengthen or write as codes.
-function backslashPattern(run: string): string {
-  const { escaped } = characterPattern("\\");
-  const count = run.match(/\\|u005c|x5c/gi)?.length ?? 0;
-  // Each step takes one backslash or the code after one, so a long run is read only once.
-  return `(?:\\\\|(?<=\\\\|${escaped})${escaped}){${count},}`;
+// How many characters of the key are matched, and how far into the text that reached.
+type Place = { index: number; at: number };
+
+// The places that can follow this one, preferred place first. Escaping can lengthen a run of
+// backslashes or write some as codes. Each one in the key still needs at least one in the text, also
+// when it is a code.
+function nextPlaces(key: string, text: string, { index, at }: Place): Place[] {
+  const afterRun = key[index - 1] === "\\";
+  const places: Place[] = [];
+  if (afterRun || key[index] === "\\") {
+    if (text[at] === "\\") {
+      let next = index;
+      let end = at;
+      for (; text[end] === "\\"; end += 1) if (key[next] === "\\") next += 1;
+      return [{ index: next, at: end }];
+    }
+    const code = text[at - 1] === "\\" ? codeEnd(text, at, "\\") : undefined;
+    if (code !== undefined) places.push({ index, at: code });
+  }
+  const char = key[index];
+  if (char !== undefined && char !== "\\") {
+    for (const end of charEnds(text, at, char, index, afterRun)) {
+      places.push({ index: index + 1, at: end });
+    }
+  }
+  return places;
+}
+
+// Keeps the memory for a huge text small.
+const MAX_REMEMBERED = 1_000_000;
+
+// Finds where the key ends if it starts here, as it is or escaped by JSON or by Node's inspect,
+// however deeply nested. Each level of escaping only adds backslashes, so extra ones are accepted.
+// The map remembers where each place led, or undefined for nowhere, so that none is tried twice.
+function matchEnd(
+  key: string,
+  text: string,
+  start: number,
+  ends: Map<number, number | undefined>,
+): number | undefined {
+  type Step = { place: Place; id: number; from?: Step };
+  const stepTo = (place: Place, from?: Step): Step => ({
+    place,
+    id: place.at * (key.length + 1) + place.index,
+    ...(from && { from }),
+  });
+  const open = [stepTo({ index: 0, at: start })];
+  for (let step = open.pop(); step; step = open.pop()) {
+    let end = ends.get(step.id);
+    if (end === undefined) {
+      if (ends.has(step.id)) continue;
+      const next = nextPlaces(key, text, step.place);
+      if (next.length > 0 || step.place.index < key.length) {
+        // Only a choice, or a run that many starts share, can be reached again in many ways.
+        if (next.length > 1 || key[step.place.index - 1] === "\\") {
+          // Forgetting costs time, never a match.
+          if (ends.size >= MAX_REMEMBERED) ends.clear();
+          ends.set(step.id, undefined);
+        }
+        // The last one added is tried first.
+        for (const place of next.reverse()) open.push(stepTo(place, step));
+        continue;
+      }
+      end = step.place.at;
+    }
+    for (let done: Step | undefined = step; done; done = done.from) {
+      if (ends.has(done.id)) ends.set(done.id, end);
+    }
+    return end;
+  }
+  return undefined;
 }
 
 // In nested JSON the backslashes that escape a quote after the key join the run that ends the key.
@@ -50,64 +123,47 @@ function quoteEscapeLength(keyCount: number, runLength: number): number {
   return 0;
 }
 
-function trailingBackslashes(text: string): number {
-  return /(?<!\\)\\*$/.exec(text)?.[0].length ?? 0;
+function trailingBackslashes(text: string, start = 0, end = text.length): number {
+  let first = end;
+  while (first > start && text[first - 1] === "\\") first -= 1;
+  return end - first;
 }
 
-// Matches the key as it is and escaped by JSON or by Node's inspect, however deeply nested. Each
-// level of escaping only adds backslashes, so any extra ones are accepted.
-function patternFor(key: string): RegExp {
-  // Runs of backslashes, and every other UTF-16 unit by itself.
-  const parts: string[] = [];
-  for (let rest = key; rest !== ""; rest = rest.slice(parts.at(-1)?.length)) {
-    parts.push(KEY_RUN.exec(rest)?.[0] ?? rest.charAt(0));
-  }
-  // A match that begins with backslashes begins at the first of them. This also keeps a long run
-  // from being tried again at every position.
-  const runStart = "(?<!\\\\)";
-  const sources = parts.map((part, index) => {
-    const start = index === 0 ? runStart : "";
-    if (part.startsWith("\\")) {
-      return start + backslashPattern(part);
+type Span = { start: number; end: number };
+
+// Every match of the key, including matches that overlap.
+function findKey(key: string, text: string): Span[] {
+  const spans: Span[] = [];
+  const keyCount = trailingBackslashes(key);
+  const ends = new Map<number, number | undefined>();
+  for (let start = 0; start < text.length; start += 1) {
+    if (text[start] !== key[0] && text[start] !== "\\") continue;
+    // A match that begins with backslashes begins at the first of them. This also keeps a long run
+    // from being tried again at every position.
+    if (text[start] === "\\" && text[start - 1] === "\\") continue;
+    let end = matchEnd(key, text, start, ends);
+    if (end === undefined) continue;
+    if (keyCount > 0 && text[end] === '"') {
+      end -= quoteEscapeLength(keyCount, trailingBackslashes(text, start, end));
     }
-    const { literal, escaped } = characterPattern(part);
-    // The run before this character already took its backslashes.
-    if (parts[index - 1]?.startsWith("\\")) return `(?:${escaped}|${literal})`;
-    // Backslashes before the key belong to it only if its first character is one that gets escaped.
-    // At least one, because a second way to match a plain character doubles the work at each one.
-    const prefixed = index > 0 || /["'`/]/.test(part) ? `${start}\\\\+${literal}|` : "";
-    // The code comes first: "\u0075" is one character, not an escaped "u" and four digits.
-    return `(?:${start}\\\\+${escaped}|${prefixed}${literal})`;
-  });
-  return new RegExp(sources.join(""), "g");
+    spans.push({ start, end });
+  }
+  return spans;
 }
 
 export function createRedactor(keys: Iterable<string> = []): Redactor {
-  const patterns = new Map<string, RegExp>();
+  const known = new Set<string>();
 
   const add = (key: string): void => {
-    if (key !== "" && !patterns.has(key)) patterns.set(key, patternFor(key));
+    if (key !== "") known.add(key);
   };
   for (const key of keys) add(key);
 
-  // Every match of every key, including matches that overlap, in order of their start.
-  const findSpans = (text: string): { start: number; end: number }[] => {
-    const spans = [];
-    for (const [key, pattern] of patterns) {
-      const keyCount = trailingBackslashes(key);
-      pattern.lastIndex = 0;
-      for (let match = pattern.exec(text); match; match = pattern.exec(text)) {
-        let end = pattern.lastIndex;
-        const runLength = trailingBackslashes(match[0]);
-        // A key that does not end with a backslash owns none of those that follow it.
-        if (keyCount === 0) end -= runLength;
-        else if (text[end] === '"') end -= quoteEscapeLength(keyCount, runLength);
-        spans.push({ start: match.index, end });
-        pattern.lastIndex = match.index + 1;
-      }
-    }
-    return spans.sort((a, b) => a.start - b.start);
-  };
+  // Every match of every key, in order of their start.
+  const findSpans = (text: string): Span[] =>
+    [...known]
+      .flatMap((key) => findKey(key, text))
+      .sort((a, b) => a.start - b.start);
 
   const redact = (text: string): string => {
     let result = "";

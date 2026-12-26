@@ -260,6 +260,26 @@ describe("createRedactor (TDM-SEC-001)", () => {
     expect(redact(`<${key}>`)).toBe("<[redacted]>");
   });
 
+  it.each([
+    ["a code in the key, plain backslashes in the text", String.raw`sk-marker\u005c`, "sk-marker\\"],
+    ["a hex code in the key", String.raw`sk-marker\x5c`, "sk-marker\\"],
+    ["a code inside the key", String.raw`sk\u005cmarker`, String.raw`sk\\marker`],
+    ["more backslashes in the key", "sk-marker\\\\", String.raw`sk-marker\u005c`],
+  ])("leaves a different string alone: %s", (_name, key, other) => {
+    const { redact } = createRedactor([key]);
+    const text = JSON.stringify(other);
+    expect(redact(other)).toBe(other);
+    // Escaping doubles the backslash of a code, which then reads as either string.
+    if (!/[ux]/.test(other)) expect(redact(text)).toBe(text);
+    expect(redact(JSON.stringify({ key }))).toBe('{"key":"[redacted]"}');
+  });
+
+  it("hides a key that holds a code when its characters are written as codes", () => {
+    const { redact } = createRedactor([String.raw`sk\u005cmarker`]);
+    expect(redact(String.raw`<sk\u005c\u0075\u0030\u0030\u0035\u0063marker>`)).toBe("<[redacted]>");
+    expect(redact(String.raw`<sk\\u\u003005cmarker>`)).toBe("<[redacted]>");
+  });
+
   it("stays fast on long runs of backslashes", () => {
     const { redact } = createRedactor(['"sk', String.raw`\sk`, "sk\\", String.raw`a\b`]);
     const text = `a${"\\".repeat(50_000)}`;
@@ -285,6 +305,21 @@ describe("createRedactor (TDM-SEC-001)", () => {
     expect(performance.now() - started).toBeLessThan(1_000);
     expect(redact(`<${key}>`)).toBe("<[redacted]>");
     expect(redact(JSON.stringify({ key }))).toBe('{"key":"[redacted]"}');
+  });
+
+  it("handles a very long text that keeps starting like the key", () => {
+    const { redact } = createRedactor([`${"s".repeat(100)}Q`]);
+    const text = "s".repeat(200_000);
+    expect(redact(text)).toBe(text);
+  }, 30_000);
+
+  it("stays fast on long runs of codes for a backslash", () => {
+    const { redact } = createRedactor([String.raw`\b`, String.raw`a\b`]);
+    const text = `a${String.raw`\u005c`.repeat(10_000)}`;
+    const started = performance.now();
+    expect(redact(text)).toBe(text);
+    expect(redact(`${text}b`)).toBe("[redacted]");
+    expect(performance.now() - started).toBeLessThan(1_000);
   });
 
   it("keeps hiding replaced and removed keys", async () => {
