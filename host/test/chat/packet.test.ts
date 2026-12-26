@@ -174,6 +174,49 @@ describe("handoff packet", () => {
     expect(packet.summaryMade).toEqual({ method: "summarizer", parts: 4 });
   });
 
+  it.each([0, 1, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY])(
+    "TDM-MOVE-002 refuses a part limit of %s",
+    async (partLimit) => {
+      const summarizer = new FakeSummarizer();
+      const events = history([user("\u{1f600}".repeat(3)), ...turns(6)]);
+
+      await expect(buildPacket(input(events, { summarizer, partLimit }))).rejects.toThrow(
+        "partLimit must be a whole number of at least 2",
+      );
+      expect(summarizer.calls).toEqual([]);
+    },
+  );
+
+  it("TDM-MOVE-002 finishes at the smallest part limit with characters outside the BMP", async () => {
+    const summarizer = new FakeSummarizer();
+    const events = history([user("\u{1f600}".repeat(3)), ...turns(6)]);
+
+    await buildPacket(input(events, { summarizer, partLimit: 2 }));
+
+    const sent = summarizer.calls.map((call) => call.text);
+    expect(sent.join("")).toBe(`User: ${"\u{1f600}".repeat(3)}`);
+    for (const text of sent) expect(/\p{Surrogate}/u.test(text)).toBe(false);
+  });
+
+  it("TDM-MOVE-002 reports the range it read, not events added while summarizing", async () => {
+    const events = history(turns(7));
+    let answer: (summary: string) => void = () => {};
+    const summarizer = {
+      summarize: () =>
+        new Promise<string>((resolve) => {
+          answer = resolve;
+        }),
+    };
+
+    const building = buildPacket(input(events, { summarizer }));
+    events.push(...history([...turns(7), user("late")]).slice(-1));
+    answer("short");
+    const packet = await building;
+
+    expect(packet).toMatchObject({ firstSeq: 1, lastSeq: 14 });
+    expect(renderPacket(packet)).not.toContain("late");
+  });
+
   it("TDM-MOVE-002 gives identical output for identical input", async () => {
     const events = history([user(decision), ...turns(8)]);
 

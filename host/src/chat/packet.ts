@@ -50,12 +50,20 @@ export type PacketInput = {
   gitState: PacketGitState;
   summarizer: Summarizer;
   cwd: string;
+  // The most characters for one summarizer call: a whole number, at least 2.
   partLimit?: number;
 };
 
 export async function buildPacket(input: PacketInput): Promise<Packet> {
   const { kind, events, gitState, summarizer, cwd, partLimit = PART_LIMIT } = input;
+  // A smaller limit cannot hold every character, so splitting would never end.
+  if (!Number.isInteger(partLimit) || partLimit < 2) {
+    throw new RangeError("partLimit must be a whole number of at least 2");
+  }
+  // Read before any await: the caller may add to the array while the summary is being written.
   const turns = turnsOf(events);
+  const firstSeq = events[0]?.seq ?? null;
+  const lastSeq = events.at(-1)?.seq ?? null;
   const older = turns.slice(0, -RECENT_TURNS).map((turn) => turn.text).join("\n\n");
   const { branch, head, status, diffStat } = gitState;
 
@@ -68,8 +76,8 @@ export async function buildPacket(input: PacketInput): Promise<Packet> {
     }),
     gitState: { branch, head, status, diffStat },
     ctxdRefs: [],
-    firstSeq: events[0]?.seq ?? null,
-    lastSeq: events.at(-1)?.seq ?? null,
+    firstSeq,
+    lastSeq,
   };
 }
 
