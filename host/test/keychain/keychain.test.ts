@@ -308,23 +308,46 @@ describe("createRedactor (TDM-SEC-001)", () => {
     expect(redact(`<${text}>`)).toBe("<[redacted]>");
   });
 
-  it("agrees with decoding for every short mix of plain and encoded backslashes", () => {
-    const key = String.raw`sk\x5c`;
+  it.each([
+    ["starts with a backslash", "\\\u0001z", "\\"],
+    ["starts with two backslashes", "\\\\\u0001z", "\\"],
+    ["starts with the last letter of a code", "c\\\u0001z", String.raw`\u005`],
+  ])("hides an escaped key right after other backslashes when it %s", (_name, key, before) => {
     const { redact } = createRedactor([key]);
+    let escaped = key;
+    for (let depth = 1; depth <= 4; depth += 1) {
+      escaped = JSON.stringify(escaped).slice(1, -1);
+      for (let count = 1; count <= 4; count += 1) {
+        const result = redact(`<${before.repeat(count)}${escaped}>`);
+        expect(result).toContain("[redacted]");
+        expect(result).not.toContain("z");
+      }
+    }
+  });
+
+  it.each([
+    ["inside the key", "sk"],
+    ["at the start of the key", ""],
+    ["after the last letter of a code", "c"],
+  ])("agrees with decoding for every short mix of backslashes %s", (_name, prefix) => {
+    const { redact } = createRedactor([String.raw`${prefix}\x5c`]);
     const decode = (text: string) =>
       text.replace(/\\(?:u00([0-9a-f]{2})|x([0-9a-f]{2})|\\)/g, (_all, code, hex) =>
         code || hex ? String.fromCharCode(parseInt(code ?? hex, 16)) : "\\",
       );
     // The key, whose backslash escaping may have lengthened or written as codes.
-    const hidden = /sk(?:\\|\\u005c)+x5c/;
+    const hidden = new RegExp(String.raw`${prefix}(?:\\|\\u005c)+x5c`);
+    const holdsKey = (text: string): boolean =>
+      hidden.test(text) || (decode(text) !== text && holdsKey(decode(text)));
     let runs = [""];
     for (let length = 1; length <= 7; length += 1) {
       runs = runs.flatMap((run) => [`${run}\\`, String.raw`${run}\u005c`]);
       for (const run of runs) {
-        const text = `sk${run}u00785c`;
-        let decoded = text;
-        while (decode(decoded) !== decoded && !hidden.test(decoded)) decoded = decode(decoded);
-        expect(redact(text)).toBe(hidden.test(decoded) ? "[redacted]" : text);
+        const text = `${prefix}${run}u00785c`;
+        // The key can begin at any of these.
+        const starts = [...text].map((_char, at) => at).filter((at) => text.startsWith(prefix, at));
+        const expected = starts.some((at) => holdsKey(text.slice(at))) ? "[redacted]" : text;
+        expect(redact(text)).toBe(expected);
       }
     }
   });

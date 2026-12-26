@@ -20,24 +20,35 @@ function codeEnd(text: string, at: number, char: string): number | undefined {
 
 const CODE_BEFORE = /\\(?:u005c|x5c)$/i;
 
-// Whether the backslashes that end here, plain or as codes, can stand for this many of the key and
-// still leave one to escape the next character. Decodes them one level at a time, because a pair of
+const decodeBackslashes = (run: string) => run.replace(/\\(?:\\|u005c|x5c)/gi, "\\");
+
+// Whether this run of backslashes, plain or as codes, can stand for this many of the key and still
+// leave one to escape the next character. Decodes it one level at a time, because a pair of
 // backslashes is one character and not an escape.
-function leavesEscape(text: string, end: number, keyCount: number): boolean {
-  let start = end;
-  for (;;) {
-    if (text[start - 1] === "\\") start -= 1;
-    else {
-      const code = CODE_BEFORE.exec(text.slice(Math.max(0, start - 6), start));
-      if (!code) break;
-      start -= code[0].length;
-    }
-  }
-  const decode = (run: string) => run.replace(/\\(?:\\|u005c|x5c)/gi, "\\");
-  let run = text.slice(start, end);
-  while (run !== "" && trailingBackslashes(run) % 2 === 0) run = decode(run);
+function leavesEscape(run: string, keyCount: number): boolean {
+  let rest = run;
+  while (rest !== "" && trailingBackslashes(rest) % 2 === 0) rest = decodeBackslashes(rest);
   // The last backslash is the one that escapes.
-  return decode(run.slice(0, -1)).split("\\").length - 1 >= keyCount;
+  return decodeBackslashes(rest.slice(0, -1)).split("\\").length - 1 >= keyCount;
+}
+
+// Whether the character at this index of the key can be escaped here, when the key has backslashes
+// just before it. The run in the text can begin before the key does, so this tries each place where
+// the key's own backslashes can begin.
+function canEscapeAfterRun(key: string, text: string, index: number, end: number): boolean {
+  const keyCount = trailingBackslashes(key, 0, index);
+  if (keyCount === 0) return false;
+  const before = key[index - keyCount - 1];
+  for (let start = end; ; ) {
+    let previous = start;
+    if (text[start - 1] === "\\") previous -= 1;
+    else previous -= CODE_BEFORE.exec(text.slice(Math.max(0, start - 6), start))?.[0].length ?? 0;
+    // The character before can also be the "c" that ends a code.
+    const canBegin = previous === start || before === undefined || text[start - 1] === before;
+    if (canBegin && leavesEscape(text.slice(start, end), keyCount)) return true;
+    if (previous === start) return false;
+    start = previous;
+  }
 }
 
 // Where one character can end, as it is or escaped, preferred end first.
@@ -53,10 +64,7 @@ function charEnds(key: string, text: string, { index, at: start }: Place): numbe
   const json = JSON.stringify(char).slice(1, -1);
   if (/^\\[a-z]$/.test(json) && text[at] === json[1]) ends.push(at + 1);
   // Both need a backslash. A run before this character already took its own, so ask if one is left.
-  if (ends.length > 0 && at === start) {
-    const keyCount = trailingBackslashes(key, 0, index);
-    if (keyCount === 0 || !leavesEscape(text, at, keyCount)) ends.length = 0;
-  }
+  if (ends.length > 0 && at === start && !canEscapeAfterRun(key, text, index, at)) ends.length = 0;
   // Backslashes before the key belong to it only if its first character is one that gets escaped.
   const mayFollow = at === start || index > 0 || /["'`/]/.test(char);
   if (text[at] === char && mayFollow) ends.push(at + 1);
