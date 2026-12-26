@@ -504,9 +504,15 @@ describe("approvals and interrupt", () => {
 
       expect(stops).toBe(1);
       expect(status(chatId)).toBe("running");
-      await expect(service.send(chatId, "more")).rejects.toMatchObject({ code: "turn_running" });
+      const sent = service.send(chatId, "more");
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(claude.calls.filter((call) => call.op === "send")).toEqual([]);
+      expect(types(chatId)).toEqual(["user_message", "error"]);
       stop.open();
       await interrupted;
+      await sent;
+      await service.settled(chatId);
+      expect(claude.calls.at(-1)).toMatchObject({ op: "send", ref: "slow", message: "more" });
       expect(status(chatId)).toBe("idle");
     },
   );
@@ -527,9 +533,15 @@ describe("approvals and interrupt", () => {
       await expect.poll(() => types(chat.id)).toContain("turn_done");
 
       expect(status(chat.id)).toBe("running");
-      await expect(service.send(chat.id, "more")).rejects.toMatchObject({ code: "turn_running" });
+      const sent = service.send(chat.id, "more");
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(claude.calls.map((call) => call.op)).toEqual(["start"]);
+      expect(types(chat.id)).toEqual(["user_message", "turn_done"]);
       stop.open();
       await interrupted;
+      await sent;
+      await service.settled(chat.id);
+      expect(claude.calls.at(-1)).toMatchObject({ op: "send", message: "more" });
       expect(status(chat.id)).toBe("idle");
       expect(errors(chat.id)).toEqual([]);
     },
