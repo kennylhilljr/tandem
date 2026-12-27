@@ -9,6 +9,7 @@ import { useHostFailure } from "./host/shell-status";
 import { tauriTransport } from "./host/tauri-transport";
 import { ChatList } from "./list/ChatList";
 import { ProjectList } from "./list/ProjectList";
+import { ProvidersPanel } from "./providers/ProvidersPanel";
 import "./styles.css";
 
 type Props = {
@@ -60,6 +61,7 @@ function Workspace({ client, reason }: WorkspaceProps) {
   const [failure, setFailure] = useState<string>();
   const [stopped, setStopped] = useState(false);
   const [attempt, setAttempt] = useState(0);
+  const [showProviders, setShowProviders] = useState(false);
   const drafts = useRef(0);
   // Chats that changed since the newest load began, which its answer may not show.
   const changed = useRef(new Map<string, Chat>());
@@ -167,6 +169,16 @@ function Workspace({ client, reason }: WorkspaceProps) {
             }}
           />
         ) : null}
+        <div className="providers">
+          <button
+            type="button"
+            aria-expanded={showProviders}
+            onClick={() => setShowProviders((shown) => !shown)}
+          >
+            Providers
+          </button>
+          {showProviders ? <ProvidersPanel client={client} /> : null}
+        </div>
       </div>
       <main>
         <h1 className="app-name">Tandem</h1>

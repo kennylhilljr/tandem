@@ -204,6 +204,24 @@ button {
   padding: 0 0.75rem 0.75rem;
 }
 
+.providers {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin-top: auto;
+  padding: 0.75rem;
+  border-top: 1px solid var(--line);
+}
+
+.providers p {
+  margin: 0.25rem 0;
+}
+
+.providers h3 {
+  margin: 0;
+  font-size: 0.85rem;
+}
+
 .sidebar h2 {
   margin: 0.5rem 0 0;
   font-size: 0.9rem;

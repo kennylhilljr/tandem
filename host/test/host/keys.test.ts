@@ -1,0 +1,163 @@
+// A key change reaches the provider on the next turn, and cuts no running turn off.
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Provider } from "../../src/adapters/contract.js";
+import type { AdapterParts, AdapterSet } from "../../src/adapters/registry.js";
+import { KeychainError } from "../../src/keychain/keychain.js";
+import { createGate, FakeAdapter } from "../fakes/fake-adapter.js";
+import { makeFolder, reaches, say, startHost, type Running } from "./harness.js";
+
+let folder: ReturnType<typeof makeFolder>;
+let running: Running;
+// Every adapter the host has built for each provider, oldest first.
+let built: Record<Provider, FakeAdapter[]>;
+// The key each turn was given, by adapter.
+let supplied: Map<FakeAdapter, (string | undefined)[]>;
+
+function buildAdapters({ supplierFor }: AdapterParts): AdapterSet {
+  const build = (provider: Provider) => {
+    const keys: (string | undefined)[] = [];
+    const keySupplier = async () => {
+      const key = await supplierFor(provider)();
+      keys.push(key);
+      return key;
+    };
+    const adapter = new FakeAdapter(provider, { keySupplier });
+    supplied.set(adapter, keys);
+    built[provider].push(adapter);
+    return adapter;
+  };
+  return {
+    adapters: new Map([
+      ["claude", build("claude")],
+      ["codex", build("codex")],
+    ]),
+    shared: { mcpServers: [] },
+  };
+}
+
+beforeEach(() => {
+  vi.spyOn(process.stderr, "write").mockReturnValue(true);
+  folder = makeFolder();
+  built = { claude: [], codex: [] };
+  supplied = new Map();
+  running = startHost(folder.data, { adapters: buildAdapters });
+});
+
+afterEach(async () => {
+  await running.host.close();
+  folder.remove();
+  vi.restoreAllMocks();
+});
+
+async function newChat(provider: Provider): Promise<string> {
+  const { id } = await running.call("projects.add", { repoPath: folder.repo });
+  return (await running.call("chats.create", { projectId: id, provider })).id;
+}
+
+async function turn(chatId: string, text: string) {
+  await running.call("chats.send", { chatId, text });
+  return reaches(running, chatId, "idle");
+}
+
+const ops = (adapter: FakeAdapter | undefined) => adapter?.calls.map((call) => call.op);
+const closes = (adapter: FakeAdapter | undefined) =>
+  vi.waitFor(() => expect(ops(adapter)).toContain("close"));
+
+describe.each<Provider>(["claude", "codex"])("a key change for %s", (provider) => {
+  it("gives a new key to the adapter on the next turn, in the same conversation", async () => {
+    const chatId = await newChat(provider);
+    await turn(chatId, "one");
+    const [first] = built[provider];
+
+    await running.call("keys.set", { provider, key: "sk-new" });
+    await closes(first);
+    await turn(chatId, "two");
+
+    const next = built[provider].at(-1)!;
+    expect(next).not.toBe(first);
+    expect(supplied.get(first!)).toEqual([undefined]);
+    expect(supplied.get(next)).toEqual(["sk-new"]);
+    const started = first!.calls.find((call) => call.op === "start");
+    expect(next.calls).toMatchObject([{ op: "send", ref: started?.ref, message: "two" }]);
+  });
+
+  it("goes back to the sign-in on the next turn after a key is removed", async () => {
+    await running.call("keys.set", { provider, key: "sk-new" });
+    const chatId = await newChat(provider);
+    await turn(chatId, "one");
+    const before = built[provider].at(-1)!;
+
+    await running.call("keys.remove", { provider });
+    await closes(before);
+    await turn(chatId, "two");
+
+    expect(supplied.get(before)).toEqual(["sk-new"]);
+    expect(supplied.get(built[provider].at(-1)!)).toEqual([undefined]);
+  });
+
+  it("lets a running turn end before its adapter is closed", async () => {
+    const busy = await newChat(provider);
+    const other = await newChat(provider);
+    const [first] = built[provider];
+    const gate = createGate();
+    first!.script({ steps: [{ wait: gate }, say("finished")] });
+    await running.call("chats.send", { chatId: busy, text: "slow" });
+    await gate.reached;
+
+    await running.call("keys.set", { provider, key: "sk-new" });
+    // Another chat does not wait, and already gets the new key.
+    await turn(other, "quick");
+    expect(supplied.get(built[provider].at(-1)!)).toEqual(["sk-new"]);
+    expect(ops(first)).toEqual(["start"]);
+
+    gate.open();
+    const { events } = await reaches(running, busy, "idle");
+    expect(events.map((event) => event.type)).toEqual([
+      "user_message",
+      "message_done",
+      "turn_done",
+    ]);
+    expect(events.at(-1)).toMatchObject({ body: { status: "completed" } });
+    await closes(first);
+  });
+});
+
+describe("key changes", () => {
+  it("leaves the other provider's adapter in place", async () => {
+    const chatId = await newChat("claude");
+    await running.call("keys.set", { provider: "codex", key: "sk-new" });
+    await turn(chatId, "one");
+
+    expect(ops(built.claude[0])).toEqual(["start"]);
+  });
+
+  it("reports a failed save, and the next turn uses what the Keychain holds", async () => {
+    const chatId = await newChat("codex");
+    running.keychain.fail("set", new KeychainError("locked"));
+
+    const refused = await running.refused("keys.set", { provider: "codex", key: "sk-new" });
+    expect(refused).toMatchObject({ reason: "keychain_failed" });
+    // A save that was reported as failed may still have been carried out.
+    running.keychain.entries.set("codex", "sk-new");
+    await turn(chatId, "one");
+
+    expect(supplied.get(built.codex.at(-1)!)).toEqual(["sk-new"]);
+  });
+
+  it("closes a replaced adapter with the host while its turn still runs", async () => {
+    const chatId = await newChat("codex");
+    const [first] = built.codex;
+    const gate = createGate();
+    first!.script({ steps: [{ wait: gate }] });
+    // The provider refuses to stop, so that only closing ends the turn.
+    vi.spyOn(first!, "interrupt").mockRejectedValue(new Error("no"));
+    await running.call("chats.send", { chatId, text: "slow" });
+    await gate.reached;
+    await running.call("keys.set", { provider: "codex", key: "sk-new" });
+
+    await running.host.close();
+
+    expect(ops(first)).toContain("close");
+    expect(running.exit).toHaveBeenCalledWith(0);
+  });
+});

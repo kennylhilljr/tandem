@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { basename, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
+import type { Provider, ProviderAdapter } from "./adapters/contract.js";
 import type { AdapterParts, AdapterSet } from "./adapters/registry.js";
 import { AskInChat } from "./approvals/ask-in-chat.js";
 import { MoveError } from "./chat/move.js";
@@ -23,6 +24,7 @@ import { WorktreeManager } from "./worktrees/manager.js";
 export type HostOptions = {
   // An absolute path to a folder that exists.
   dataFolder: string;
+  // Called again after a key change, to replace that provider's adapter.
   adapters: (parts: AdapterParts) => AdapterSet;
   // The shell's Keychain, reached over the protocol, when missing.
   keychain?: Keychain | undefined;
@@ -69,7 +71,12 @@ export function createHost(options: HostOptions): Host {
     new KeychainBridge((operation, signal) => server.keychain(operation, signal));
   const { keys, supplierFor } = createProviderKeys(keychain, redactor);
   const worktrees = new WorktreeManager({ root: join(dataFolder, "worktrees") });
-  const { adapters, shared } = options.adapters({ supplierFor, warn: logger.warn });
+  const buildAdapters = () => options.adapters({ supplierFor, warn: logger.warn });
+  const { adapters: firstAdapters, shared } = buildAdapters();
+  // The chat service looks an adapter up here for each turn, so a replaced one gets no new turns.
+  const adapters = new Map(firstAdapters);
+  // Replaced adapters that are not closed yet.
+  const retired = new Set<ProviderAdapter>();
   const store = new Store(join(dataFolder, "tandem.db"), { redact });
   const pushChat = (chat: Chat) => server.push({ type: "chat_changed", chat });
 
@@ -137,6 +144,41 @@ export function createHost(options: HostOptions): Host {
     } finally {
       writes.delete(result);
     }
+  }
+
+  function busyChats(): Chat[] {
+    return store
+      .listProjects()
+      .flatMap((project) => store.listChats(project.id))
+      .filter((chat) => chat.status !== "idle" && chat.status !== "interrupted");
+  }
+
+  // A provider's process may hold the key it started with until it exits. So the next turn gets a
+  // new adapter, and the old one is closed once the turns that use it are over.
+  function replaceAdapter(provider: Provider): void {
+    const old = adapters.get(provider);
+    if (closing || !old) return;
+    const fresh = buildAdapters().adapters.get(provider);
+    if (!fresh) return;
+    const using = busyChats().filter(
+      (chat) => chat.currentProvider === provider || chat.stagedProvider === provider,
+    );
+    adapters.set(provider, fresh);
+    retired.add(old);
+    void Promise.allSettled(using.map(({ id }) => service.settled(id)))
+      .then(() => old.close())
+      .catch((error: unknown) => logger.error("a replaced adapter did not close", error))
+      .finally(() => retired.delete(old));
+  }
+
+  // Also after a failure, because the Keychain may have changed before it was reported.
+  async function changeKey(provider: Provider, change: () => Promise<void>): Promise<null> {
+    try {
+      await change();
+    } finally {
+      replaceAdapter(provider);
+    }
+    return null;
   }
 
   // The store redacts what it writes. This also covers a key that became known after that.
@@ -231,24 +273,16 @@ export function createHost(options: HostOptions): Host {
       claude: await keys.has("claude"),
       codex: await keys.has("codex"),
     }),
-    "keys.set": async ({ provider, key }) => {
-      await keys.set(provider, key);
-      return null;
-    },
-    "keys.remove": async ({ provider }) => {
-      await keys.remove(provider);
-      return null;
-    },
+    "keys.set": ({ provider, key }) => changeKey(provider, () => keys.set(provider, key)),
+    "keys.remove": ({ provider }) => changeKey(provider, () => keys.remove(provider)),
   };
 
   async function stop(): Promise<void> {
-    const running = store
-      .listProjects()
-      .flatMap((project) => store.listChats(project.id))
-      .filter((chat) => chat.status !== "idle" && chat.status !== "interrupted");
+    const running = busyChats();
     const interrupted = Promise.allSettled(running.map(({ id }) => service.interrupt(id)));
     await Promise.race([interrupted, delay(INTERRUPT_MS, undefined, { ref: false })]);
-    await Promise.allSettled([...adapters.values()].map(async (adapter) => adapter.close()));
+    const open = [...adapters.values(), ...retired];
+    await Promise.allSettled(open.map(async (adapter) => adapter.close()));
     // Closing an adapter ends what an interrupt could not.
     await Promise.allSettled([...running.map(({ id }) => service.settled(id)), ...writes]);
     store.close();
