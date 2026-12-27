@@ -21,6 +21,8 @@ import {
   unknown,
   type Step,
 } from "./claude-transcripts.js";
+import { FakeAdapter } from "../fakes/fake-adapter.js";
+import { makeFolder, reaches, say, startHost } from "../host/harness.js";
 
 function input(overrides: Partial<TurnInput> = {}): TurnInput {
   return {
@@ -726,5 +728,53 @@ describe("summarize", () => {
     const { adapter } = setup([failure("overloaded")]);
 
     await expect(adapter.summarize({ cwd: "/work", text: "t" })).rejects.toThrow("overloaded");
+  });
+});
+
+describe("a move to Claude", () => {
+  // TDM-MOVE-001, PRD-04: a provider that does no work has not started.
+  it("stays on the current provider when Claude is signed out", async () => {
+    const folder = makeFolder();
+    const { adapter } = setup([
+      init(),
+      reply("m1", "Not signed in", { error: "authentication_failed" }),
+      apiError("Not signed in"),
+    ]);
+    const codex = new FakeAdapter("codex");
+    const running = startHost(folder.data, {
+      adapters: () => ({
+        adapters: new Map<"claude" | "codex", ClaudeAdapter | FakeAdapter>([
+          ["claude", adapter],
+          ["codex", codex],
+        ]),
+        shared: { mcpServers: [] },
+      }),
+    });
+    try {
+      const project = await running.call("projects.add", { repoPath: folder.repo });
+      const { id: chatId } = await running.call("chats.create", {
+        projectId: project.id,
+        provider: "codex",
+      });
+      codex.script({ steps: [say("ok")] });
+      await running.call("chats.send", { chatId, text: "first" });
+      await reaches(running, chatId, "idle");
+      await running.call("chats.stageMove", { chatId, provider: "claude" });
+
+      const refused = await running.refused("chats.send", { chatId, text: "carry on" });
+
+      expect(refused).toMatchObject({ reason: "provider_failed" });
+      const { chat, segments, events } = await reaches(running, chatId, "idle");
+      expect(chat).toMatchObject({ currentProvider: "codex", stagedProvider: "claude" });
+      expect(segments).toMatchObject([{ provider: "codex" }]);
+      expect(events.map((event) => event.type)).not.toContain("provider_moved");
+      expect(events.at(-1)).toMatchObject({
+        type: "error",
+        body: { message: "could not move: Not signed in" },
+      });
+    } finally {
+      await running.host.close();
+      folder.remove();
+    }
   });
 });

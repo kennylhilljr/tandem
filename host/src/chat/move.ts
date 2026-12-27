@@ -1,5 +1,6 @@
 // Carries out a staged provider move on the next send (PRD-04). The incoming provider is asked
-// first, and nothing of the move is written until it accepts. It never branches on a provider name.
+// first, and nothing of the move is written until it does some work: a provider can accept a turn
+// and only then find that it is signed out. It never branches on a provider name.
 import { randomUUID } from "node:crypto";
 import type { Provider, ProviderAdapter, SharedContext } from "../adapters/contract.js";
 import type { ApprovalDecider } from "../approvals/decider.js";
@@ -8,7 +9,7 @@ import type { Chat, EventRecord, PacketKind, Segment } from "../store/types.js";
 import type { WorktreeManager } from "../worktrees/manager.js";
 import { buildPacket, renderPacket, type Packet } from "./packet.js";
 import type { Summarizer } from "./summarizer.js";
-import { TurnRunner, type TurnRecorder } from "./turn-runner.js";
+import { TurnRunner, type TurnEvent, type TurnRecorder } from "./turn-runner.js";
 
 // The move did not happen: the chat keeps its provider, and the move stays staged.
 export class MoveError extends Error {
@@ -56,7 +57,7 @@ export class ProviderMove {
   }
 
   // Gives the move up if the provider has not been called. A turn that has started is stopped
-  // through its runner instead.
+  // through its runner instead, which also gives the move up if the provider has done no work.
   stop(): void {
     this.#stopRequested = true;
     this.#abandon?.();
@@ -96,8 +97,20 @@ export class ProviderMove {
 
     const segmentId = randomUUID();
     const after = this.#options.recorderFor(segmentId);
+    let ref = "";
     let moved = false;
-    let failure = "the provider did not accept the turn";
+    // Why the move did not happen, once that is known.
+    let failure: string | undefined;
+    let accept!: () => void;
+    let refuse!: (error: MoveError) => void;
+    const outcome = new Promise<void>((resolve, reject) => {
+      accept = resolve;
+      refuse = reject;
+    });
+    const fail = (reason: string) => {
+      failure = reason;
+      this.#recordFailure(current, reason);
+    };
     const turn = new TurnRunner({
       adapter: target,
       decider,
@@ -111,25 +124,41 @@ export class ProviderMove {
         shared,
       },
       recorder: {
-        // The first call after the provider accepts, before any of its events are read. If it
+        saveRef: (accepted) => {
+          ref = accepted;
+        },
+        // The first event that shows work writes the move, ahead of the event itself. If that
         // throws, the runner records the error and interrupts the new turn.
-        saveRef: (ref) => {
-          const events = this.#commit(current, segmentId, ref, packet);
-          moved = true;
-          this.#options.publish(events);
-        },
         record: (event, status) => {
-          if (moved) return after.record(event, status);
-          if (event.type !== "error") return;
-          failure = event.body.message;
-          this.#recordFailure(current, failure);
+          if (!moved) {
+            if (!showsWork(event)) {
+              if (event.type === "error") fail(event.body.message);
+              else if (event.type === "turn_done") fail(stopped().message);
+              return;
+            }
+            const events = this.#commit(current, segmentId, ref, packet);
+            moved = true;
+            this.#options.publish(events);
+            accept();
+          }
+          after.record(event, status);
         },
-        finish: () => after.finish(),
+        // The turn goes on, and the move may still happen.
+        recordRefusedStop: (event) => {
+          if (moved) return after.record(event);
+          if (event.type !== "error") return;
+          this.#append(current, event.body.message);
+          // The move had already failed, and the caller need not wait for the provider to stop.
+          if (failure !== undefined) refuse(new MoveError(failure));
+        },
+        finish: () => {
+          if (!moved) refuse(new MoveError(failure ?? "the provider did no work"));
+          after.finish();
+        },
       },
     });
     this.#options.onTurn(turn);
-    await turn.accepted;
-    if (!moved) throw new MoveError(failure);
+    await outcome;
   }
 
   async #packet(earlier: Segment | undefined): Promise<Packet> {
@@ -202,8 +231,12 @@ export class ProviderMove {
     });
   }
 
-  // Shown in the segment the chat stays on. A chat with no segment has nowhere to hold it.
   #recordFailure(current: Segment | undefined, reason: string): void {
+    this.#append(current, `could not move: ${reason}`);
+  }
+
+  // Shown in the segment the chat stays on. A chat with no segment has nowhere to hold it.
+  #append(current: Segment | undefined, message: string): void {
     if (!current) return;
     const { store, chat } = this.#options;
     try {
@@ -211,13 +244,20 @@ export class ProviderMove {
         chatId: chat.id,
         segmentId: current.id,
         type: "error",
-        body: { message: `could not move: ${reason}` },
+        body: { message },
       });
       this.#options.publish([event]);
     } catch {
       // The store cannot take the error either. The caller is still told.
     }
   }
+}
+
+// Whether an event shows that the provider is working. A failed or stopped turn does not by itself,
+// and an answer to an approval only follows a request.
+function showsWork(event: TurnEvent): boolean {
+  if (event.type === "error" || event.type === "approval_resolved") return false;
+  return event.type !== "turn_done" || event.body.status === "completed";
 }
 
 function stopped(): Error {

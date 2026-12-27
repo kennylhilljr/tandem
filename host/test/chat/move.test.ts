@@ -180,7 +180,8 @@ describe("moving on the next send", () => {
   it("leaves the pushed chat with its title while the first turn runs", async () => {
     await stage("codex");
     const gate = createGate();
-    running.fakes.codex.script({ steps: [{ wait: gate }] });
+    // The send resolves at the first sign of work, and the turn then goes on.
+    running.fakes.codex.script({ steps: [say("working"), { wait: gate }] });
 
     await send("hello");
     await gate.reached;
@@ -375,7 +376,11 @@ describe("a move that does not happen", () => {
     expect(await refusedSend("carry on")).toMatchObject({ reason: "provider_failed" });
 
     await expectNotMoved(/disk trouble/);
-    expect(running.fakes.codex.calls.at(-1)).toEqual({ op: "interrupt", ref: "codex-ref-1" });
+    // The request is what showed the work, so it is also answered.
+    expect(running.fakes.codex.calls.slice(-2)).toMatchObject([
+      { op: "interrupt", ref: "codex-ref-1" },
+      { op: "approval", ref: "codex-ref-1", decision: "cancel" },
+    ]);
     expect(await running.call("approvals.pending", { chatId })).toEqual([]);
   });
 
@@ -407,5 +412,94 @@ describe("a move that does not happen", () => {
     expect(events.map((event) => event.type)).not.toContain("provider_moved");
     gate.open();
     await moving;
+  });
+});
+
+// PRD-04: a provider that accepts the turn has not started until it does some work.
+describe("a move waits for the incoming provider's first work", () => {
+  const failed = { emit: { type: "error", body: { message: "not signed in" } } } as const;
+
+  async function waiting() {
+    await turn(DECISION);
+    await stage("codex");
+    const gate = createGate();
+    running.fakes.codex.script({ steps: [{ wait: gate }] });
+    const moving = running.refused("chats.send", { chatId, text: "carry on" });
+    await gate.reached;
+    return { gate, moving };
+  }
+
+  it("keeps the provider when the turn fails before any work, and can be retried", async () => {
+    await turn(DECISION);
+    await stage("codex");
+    running.fakes.codex.script({ steps: [failed] });
+
+    expect(await refusedSend("carry on")).toMatchObject({ reason: "provider_failed" });
+    await expectNotMoved(/could not move: not signed in/);
+
+    await send("carry on");
+    expect((await idle()).chat).toMatchObject({ currentProvider: "codex", stagedProvider: null });
+  });
+
+  it("keeps the move when the turn fails after output", async () => {
+    await turn(DECISION);
+    await stage("codex");
+    running.fakes.codex.script({ steps: [say("working"), failed] });
+
+    await send("carry on");
+
+    const { chat, events, segments } = await idle();
+    expect(chat).toMatchObject({ currentProvider: "codex", stagedProvider: null });
+    expect(segments).toMatchObject([{ provider: "claude" }, { provider: "codex" }]);
+    expect(events.slice(3).map((event) => event.type)).toEqual([
+      "provider_moved",
+      "user_message",
+      "message_done",
+      "error",
+    ]);
+  });
+
+  it("gives the move up when stopped before any work", async () => {
+    const { moving } = await waiting();
+    expect((await detail()).chat).toMatchObject({ status: "moving", currentProvider: "claude" });
+
+    await running.call("chats.interrupt", { chatId });
+
+    expect(await moving).toMatchObject({ reason: "provider_failed" });
+    await expectNotMoved(/could not move: the move was stopped/);
+    expect(running.fakes.codex.calls.at(-1)).toEqual({ op: "interrupt", ref: "codex-ref-1" });
+  });
+
+  it("goes on waiting, and shows why, when the provider refuses to stop", async () => {
+    const { gate, moving } = await waiting();
+    running.fakes.codex.interrupt = async () => {
+      throw new Error("busy");
+    };
+
+    await running.refused("chats.interrupt", { chatId });
+
+    const held = await detail();
+    expect(held.chat).toMatchObject({ status: "moving", currentProvider: "claude" });
+    expect(held.events.at(-1)).toMatchObject({ body: { message: "could not stop: busy" } });
+    gate.open();
+    expect(await moving).toBeUndefined();
+    expect((await idle()).chat).toMatchObject({ currentProvider: "codex", stagedProvider: null });
+  });
+
+  it("lets an approval that is the first event of a moved turn be answered", async () => {
+    await turn(DECISION);
+    await stage("codex");
+    running.fakes.codex.script({ steps: [{ approval: request }] });
+
+    await send("carry on");
+    const [pending] = await vi.waitFor(async () => {
+      const found = await running.call("approvals.pending", { chatId });
+      expect(found).toHaveLength(1);
+      return found;
+    });
+    await running.call("approvals.answer", { approvalId: pending!.id, decision: "allow" });
+
+    expect((await idle()).segments).toHaveLength(2);
+    expect(running.fakes.codex.calls.at(-1)).toMatchObject({ op: "approval", decision: "allow" });
   });
 });
