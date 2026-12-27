@@ -1063,4 +1063,22 @@ mod tests {
             "/usr/bin:/usr/local/bin:/opt/homebrew/bin:/u/.local/bin"
         );
     }
+
+    // The app looks for host/dist/main.js in its resources, and only tools/build-app.sh may need
+    // the staged folder.
+    #[test]
+    fn only_the_app_build_bundles_the_staged_host() {
+        let parse = |text| serde_json::from_str::<serde_json::Value>(text).unwrap();
+        let base = parse(include_str!("../tauri.conf.json"));
+        assert!(base["bundle"]["resources"].is_null());
+
+        let bundle = parse(include_str!("../tauri.bundle.conf.json"));
+        assert_eq!(
+            bundle["bundle"]["resources"],
+            serde_json::json!({
+                "../build/stage/host": "host",
+                "../build/stage/node_modules": "node_modules"
+            })
+        );
+    }
 }
