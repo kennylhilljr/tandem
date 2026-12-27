@@ -55,8 +55,8 @@ export function Composer({ running, toggle, onSend, onStop }: Props) {
           {failure}
         </p>
       )}
+      <div className="composer-toggle">{toggle}</div>
       <div className="composer-row">
-        <div className="composer-toggle">{toggle}</div>
         <label>
           <span>Message</span>
           <textarea
