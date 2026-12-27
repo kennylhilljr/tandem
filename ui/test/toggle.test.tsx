@@ -398,6 +398,39 @@ describe("provider toggle", () => {
     },
   );
 
+  it("TDM-MOVE-004 does not open a stale prompt after an unseen turn ends", async () => {
+    const { host, chatId } = await open();
+    host.chats[0]!.status = "running";
+    host.hold();
+    await flip("codex");
+
+    await run(() => {
+      host.change(chatId, { status: "idle" });
+      host.change(chatId, { status: "running" });
+    });
+    await run(() => host.release());
+
+    expect(prompt()).toBeNull();
+    expect(position()).toBe("claude");
+    expect(changes(host)).toHaveLength(1);
+  });
+
+  it("TDM-MOVE-004 closes a prompt when an unseen turn ends", async () => {
+    const { host, chatId } = await open();
+    host.chats[0]!.status = "running";
+    await flip("codex");
+    expect(prompt()).not.toBeNull();
+
+    await run(() => {
+      host.change(chatId, { status: "idle" });
+      host.change(chatId, { status: "running" });
+    });
+
+    expect(prompt()).toBeNull();
+    expect(position()).toBe("claude");
+    expect(changes(host)).toHaveLength(1);
+  });
+
   it("closes an open prompt when one turn ends and the next starts at once", async () => {
     const { host, chatId } = await open("running");
     await flip("codex");
