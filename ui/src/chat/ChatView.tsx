@@ -9,8 +9,8 @@ import { TranscriptItem } from "./TranscriptItem";
 
 export const PROVIDER_NAMES: Record<Provider, string> = { claude: "Claude", codex: "Codex" };
 
-// Statuses in which a turn is under way.
-const LIVE: readonly ChatStatus[] = ["running", "awaiting_approval", "moving"];
+// Statuses in which a turn is under way. A move is not one: its turn has yet to start.
+const LIVE: readonly ChatStatus[] = ["running", "awaiting_approval"];
 // How close to the end still counts as reading the end, in pixels.
 const NEAR_BOTTOM = 32;
 
@@ -54,6 +54,7 @@ export function ChatView({ client, chat: opened, toggle }: Props) {
   }, [client, chatId, attempt]);
 
   const live = LIVE.includes(chat.status);
+  const moving = chat.status === "moving";
   const items = buildTranscript(snapshot?.events ?? [], snapshot?.segments);
 
   // A request is answered with the host's own id for it, which its event does not carry.
@@ -112,6 +113,8 @@ export function ChatView({ client, chat: opened, toggle }: Props) {
         {items.map((item) => (
           <TranscriptItem
             key={item.key}
+            client={client}
+            chatId={chatId}
             item={item}
             live={live}
             approvalId={
@@ -150,9 +153,22 @@ export function ChatView({ client, chat: opened, toggle }: Props) {
           This chat was interrupted. Send a message to continue.
         </p>
       ) : null}
+      {moving ? (
+        <p className="notice" role="status">
+          {chat.stagedProvider ? `Moving to ${PROVIDER_NAMES[chat.stagedProvider]}` : "Moving"}
+        </p>
+      ) : null}
       <Composer
         running={live}
-        toggle={toggle}
+        moving={moving}
+        // Disabling the fieldset disables the toggle without losing what it holds.
+        toggle={
+          toggle ? (
+            <fieldset className="move-lock" disabled={moving}>
+              {toggle}
+            </fieldset>
+          ) : undefined
+        }
         onSend={async (text) => {
           await client["chats.send"]({ chatId, text });
         }}
