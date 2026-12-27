@@ -40,7 +40,7 @@ export class FakeHost implements Transport {
     const { id, method, params } = request;
     this.calls.push({ method, params });
     // The answer is worked out now and may be delivered later, as with a real snapshot.
-    const error = this.#failures.get(method);
+    const error = this.#failures.get(method) ?? this.#refusal(request);
     const answer: HostToShellMessage = error
       ? { kind: "response", id, error }
       : {
@@ -53,6 +53,15 @@ export class FakeHost implements Transport {
     const deliver = () => this.deliver(answer);
     if (this.#holding) this.#held.push(deliver);
     else queueMicrotask(deliver);
+  }
+
+  // As the host does, refuses to stage a move during a turn without saying when.
+  #refusal(request: RequestMessage): ProtocolError | undefined {
+    if (request.method !== "chats.stageMove" || request.params.whenRunning) return undefined;
+    const chat = this.#chat(request.params.chatId);
+    const busy = chat.status === "running" || chat.status === "awaiting_approval";
+    if (!busy || request.params.provider === chat.currentProvider) return undefined;
+    return { code: "failed", reason: "choice_required", message: "choose when to move" };
   }
 
   // Keeps responses back until `release`.
@@ -173,16 +182,29 @@ export class FakeHost implements Transport {
       segments: this.segments.filter((segment) => segment.chatId === chatId),
       events: this.events.filter((event) => event.chatId === chatId),
     }),
-    "chats.create": async ({ projectId, provider }) => this.addChat(provider, projectId),
+    "chats.create": async ({ projectId, provider }) => {
+      // The host remembers the provider for the project.
+      const project = this.projects.find(({ id }) => id === projectId);
+      if (project) project.defaultProvider = provider;
+      return this.addChat(provider, projectId);
+    },
     "chats.send": async ({ chatId, text }) => {
       this.emit(chatId, "user_message", { text });
       return null;
     },
     "chats.interrupt": async () => null,
-    "chats.stageMove": async ({ chatId, provider }) =>
-      Object.assign(this.#chat(chatId), { stagedProvider: provider }),
-    "chats.cancelMove": async ({ chatId }) =>
-      Object.assign(this.#chat(chatId), { stagedProvider: null }),
+    "chats.stageMove": async ({ chatId, provider, whenRunning }) => {
+      if (whenRunning === "stop_now") this.change(chatId, { status: "idle" });
+      const chat = this.#chat(chatId);
+      this.change(chatId, {
+        stagedProvider: provider === chat.currentProvider ? null : provider,
+      });
+      return chat;
+    },
+    "chats.cancelMove": async ({ chatId }) => {
+      this.change(chatId, { stagedProvider: null });
+      return this.#chat(chatId);
+    },
     "approvals.pending": async ({ chatId }) =>
       this.approvals.filter((approval) => approval.chatId === chatId),
     "approvals.answer": async () => null,
