@@ -5,8 +5,10 @@ import type { Readable, Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import type { AdapterParts, AdapterSet } from "./adapters/registry.js";
 import { AskInChat } from "./approvals/ask-in-chat.js";
+import { MoveError } from "./chat/move.js";
 import { ChatError, ChatService, titleOf, type ChatErrorCode } from "./chat/service.js";
 import { StagingError, type StagingRefusal } from "./chat/staging.js";
+import { AdapterSummarizer } from "./chat/summarizer.js";
 import { KeychainBridge } from "./keychain/bridge.js";
 import type { Keychain } from "./keychain/keychain.js";
 import { createLogger, type Logger } from "./keychain/logger.js";
@@ -42,13 +44,15 @@ const FORCE_EXIT_MS = 5000;
 // How long the providers may take to stop their turns before the adapters are closed anyway.
 const INTERRUPT_MS = 2000;
 
-const REASONS: Partial<Record<ChatErrorCode | StagingRefusal, FailureReason>> = {
+type RefusalCode = ChatErrorCode | StagingRefusal | MoveError["code"];
+
+const REASONS: Partial<Record<RefusalCode, FailureReason>> = {
   unknown_project: "not_found",
   unknown_chat: "not_found",
   unknown_provider: "provider_failed",
   turn_running: "turn_running",
   approval_pending: "turn_running",
-  move_not_available: "not_available",
+  move_failed: "provider_failed",
   choice_required: "choice_required",
   move_in_progress: "turn_running",
 };
@@ -73,7 +77,14 @@ export function createHost(options: HostOptions): Host {
     // The chat's status changed before the request could be answered, so the UI is told again.
     if (update.type === "opened") pushChat(findChat(update.approval.chatId));
   });
-  const service = new ChatService({ store, worktrees, decider, adapters, shared });
+  const service = new ChatService({
+    store,
+    worktrees,
+    decider,
+    adapters,
+    shared,
+    summarizerFor: (adapter) => new AdapterSummarizer(adapter),
+  });
 
   let closing: Promise<void> | undefined;
   // Requests that will still write to the store.
@@ -140,10 +151,6 @@ export function createHost(options: HostOptions): Host {
     const request = { ...(redactAll(approval.request, redact) as object), kind };
     return { ...approval, request } as PendingApproval;
   }
-
-  const notAvailable = async (): Promise<never> => {
-    throw new HostError("not_available");
-  };
 
   const api: HostApi = {
     "projects.list": async () => store.listProjects(),
@@ -213,7 +220,13 @@ export function createHost(options: HostOptions): Host {
       }
       return null;
     },
-    "packets.get": notAvailable,
+    "packets.get": async ({ chatId, toSegmentId }) => {
+      // A packet may be older than a key, so it is redacted again on its way out.
+      await learnKeys();
+      const packets = store.listPackets(findChat(chatId).id);
+      const found = packets.find((packet) => packet.toSegmentId === toSegmentId);
+      return found ? { ...found, packet: redactAll(found.packet, redact) } : null;
+    },
     "keys.status": async () => ({
       claude: await keys.has("claude"),
       codex: await keys.has("codex"),
@@ -232,7 +245,7 @@ export function createHost(options: HostOptions): Host {
     const running = store
       .listProjects()
       .flatMap((project) => store.listChats(project.id))
-      .filter((chat) => chat.status === "running" || chat.status === "awaiting_approval");
+      .filter((chat) => chat.status !== "idle" && chat.status !== "interrupted");
     const interrupted = Promise.allSettled(running.map(({ id }) => service.interrupt(id)));
     await Promise.race([interrupted, delay(INTERRUPT_MS, undefined, { ref: false })]);
     await Promise.allSettled([...adapters.values()].map(async (adapter) => adapter.close()));
@@ -295,7 +308,10 @@ function withReasons(api: HostApi, logger: Logger): HostApi {
         return await call(params);
       } catch (error) {
         if (error instanceof HostError) throw error;
-        const known = error instanceof ChatError || error instanceof StagingError;
+        const known =
+          error instanceof ChatError ||
+          error instanceof StagingError ||
+          error instanceof MoveError;
         const reason = known ? REASONS[error.code] : undefined;
         if (reason) throw new HostError(reason);
         logger.error(`${method} failed`, error);

@@ -18,7 +18,8 @@ export type PacketKind = (typeof PACKET_KINDS)[number];
 
 export type StoredEventBodies = EventBodies & {
   user_message: { text: string };
-  provider_moved: { from: Provider; to: Provider };
+  // The time of the move is the event's own.
+  provider_moved: { from: Provider; to: Provider; packetId: string; movedBy: "user" };
   approval_resolved: { requestId: string; decision: ApprovalDecision };
   turn_interrupted: { reason?: string };
 };
