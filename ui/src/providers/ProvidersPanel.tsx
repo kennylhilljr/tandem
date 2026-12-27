@@ -41,7 +41,8 @@ export function ProvidersPanel({ client }: { client: HostClient }) {
     <section aria-label="Provider keys">
       <p className="quiet">
         A key is optional. Use one if the sign-in on this Mac does not work. A change applies from the
-        next message. A turn that is already running is not affected.
+        next message. A turn that is already running finishes first, and the next message to that
+        provider waits for it.
       </p>
       {status.state === "unreadable" ? (
         <div className="problem" role="alert">
@@ -85,7 +86,9 @@ function ProviderKey({ client, provider, hasKey, loading, onChanged }: KeyProps)
   const [done, setDone] = useState<string>();
   const [problem, setProblem] = useState<string>();
 
-  async function change(call: () => Promise<null>, success: string, failure: string) {
+  // A reported failure does not prove that nothing changed, so `unconfirmed` must not say so. The
+  // status, which is read again, shows what is stored.
+  async function change(call: () => Promise<null>, success: string, unconfirmed: string) {
     setBusy(true);
     setConfirming(false);
     setDone(undefined);
@@ -94,9 +97,8 @@ function ProviderKey({ client, provider, hasKey, loading, onChanged }: KeyProps)
       await call();
       setDone(success);
     } catch (error) {
-      setProblem(`${failure} ${explain(error)}`);
+      setProblem(`${unconfirmed} ${explain(error)}`);
     }
-    // Also after a failure, when what the Keychain holds is least certain.
     await onChanged();
     setBusy(false);
   }
@@ -116,7 +118,7 @@ function ProviderKey({ client, provider, hasKey, loading, onChanged }: KeyProps)
     void change(
       () => client["keys.set"]({ provider, key }),
       "Saved. It applies from the next message.",
-      "The key was not saved.",
+      "Could not confirm that the key was saved.",
     );
   }
 
@@ -165,7 +167,7 @@ function ProviderKey({ client, provider, hasKey, loading, onChanged }: KeyProps)
                 void change(
                   () => client["keys.remove"]({ provider }),
                   "Removed. This applies from the next message.",
-                  "The key was not removed.",
+                  "Could not confirm that the key was removed.",
                 )
               }
             >

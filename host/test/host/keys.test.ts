@@ -63,6 +63,24 @@ const ops = (adapter: FakeAdapter | undefined) => adapter?.calls.map((call) => c
 const closes = (adapter: FakeAdapter | undefined) =>
   vi.waitFor(() => expect(ops(adapter)).toContain("close"));
 
+// Long enough for a turn that is not held back to start.
+const pause = () => new Promise((resolve) => setTimeout(resolve, 50));
+// The messages a provider was given, over all of its adapters.
+const turns = (provider: Provider) =>
+  built[provider].flatMap(({ calls }) =>
+    calls.flatMap((call) => (call.op === "start" || call.op === "send" ? [call.message] : [])),
+  );
+
+// Starts a turn that runs until the gate is opened.
+async function slowTurn(provider: Provider, chatId: string) {
+  const first = built[provider].at(-1)!;
+  const gate = createGate();
+  first.script({ steps: [{ wait: gate }, say("finished")] });
+  await running.call("chats.send", { chatId, text: "slow" });
+  await gate.reached;
+  return { first, gate };
+}
+
 describe.each<Provider>(["claude", "codex"])("a key change for %s", (provider) => {
   it("gives a new key to the adapter on the next turn, in the same conversation", async () => {
     const chatId = await newChat(provider);
@@ -95,20 +113,28 @@ describe.each<Provider>(["claude", "codex"])("a key change for %s", (provider) =
     expect(supplied.get(built[provider].at(-1)!)).toEqual([undefined]);
   });
 
-  it("lets a running turn end before its adapter is closed", async () => {
+  it("starts no turn until the running one has ended and close() is done", async () => {
     const busy = await newChat(provider);
     const other = await newChat(provider);
-    const [first] = built[provider];
-    const gate = createGate();
-    first!.script({ steps: [{ wait: gate }, say("finished")] });
-    await running.call("chats.send", { chatId: busy, text: "slow" });
-    await gate.reached;
+    const { first, gate } = await slowTurn(provider, busy);
+    const closing = createGate();
+    const close = first.close.bind(first);
+    vi.spyOn(first, "close").mockImplementation(async () => {
+      closing.arrive();
+      await closing.opened;
+      await close();
+    });
 
     await running.call("keys.set", { provider, key: "sk-new" });
-    // Another chat does not wait, and already gets the new key.
-    await turn(other, "quick");
-    expect(supplied.get(built[provider].at(-1)!)).toEqual(["sk-new"]);
-    expect(ops(first)).toEqual(["start"]);
+    const sent = running.call("chats.send", { chatId: other, text: "quick" });
+    await pause();
+    // The running turn goes on, and nothing of the waiting message has happened yet.
+    expect(first.close).not.toHaveBeenCalled();
+    expect(turns(provider)).toEqual(["slow"]);
+    expect(await running.call("chats.get", { chatId: other })).toMatchObject({
+      chat: { status: "idle" },
+      events: [],
+    });
 
     gate.open();
     const { events } = await reaches(running, busy, "idle");
@@ -118,7 +144,16 @@ describe.each<Provider>(["claude", "codex"])("a key change for %s", (provider) =
       "turn_done",
     ]);
     expect(events.at(-1)).toMatchObject({ body: { status: "completed" } });
-    await closes(first);
+    await closing.reached;
+    await pause();
+    expect(turns(provider)).toEqual(["slow"]);
+
+    closing.open();
+    await sent;
+    await reaches(running, other, "idle");
+    expect(ops(first)).toEqual(["start", "close"]);
+    expect(turns(provider)).toEqual(["slow", "quick"]);
+    expect(supplied.get(built[provider].at(-1)!)).toEqual(["sk-new"]);
   });
 });
 
@@ -144,20 +179,82 @@ describe("key changes", () => {
     expect(supplied.get(built.codex.at(-1)!)).toEqual(["sk-new"]);
   });
 
-  it("closes a replaced adapter with the host while its turn still runs", async () => {
-    const chatId = await newChat("codex");
-    const [first] = built.codex;
-    const gate = createGate();
-    first!.script({ steps: [{ wait: gate }] });
-    // The provider refuses to stop, so that only closing ends the turn.
-    vi.spyOn(first!, "interrupt").mockRejectedValue(new Error("no"));
-    await running.call("chats.send", { chatId, text: "slow" });
-    await gate.reached;
+  it("keeps the other provider available during a restart", async () => {
+    const codex = await newChat("codex");
+    const claude = await newChat("claude");
+    const { gate } = await slowTurn("codex", codex);
     await running.call("keys.set", { provider: "codex", key: "sk-new" });
+
+    await turn(claude, "one");
+
+    expect(turns("claude")).toEqual(["one"]);
+    gate.open();
+  });
+
+  it("holds back a move to a provider that is restarting", async () => {
+    const codex = await newChat("codex");
+    const moving = await newChat("claude");
+    await turn(moving, "one");
+    const { first, gate } = await slowTurn("codex", codex);
+    await running.call("keys.set", { provider: "codex", key: "sk-new" });
+
+    // Sent without waiting for the answer, so the move may not be staged yet.
+    const staged = running.call("chats.stageMove", { chatId: moving, provider: "codex" });
+    const sent = running.call("chats.send", { chatId: moving, text: "two" });
+    await staged;
+    await pause();
+    expect(turns("codex")).toEqual(["slow"]);
+
+    gate.open();
+    await sent;
+    expect((await reaches(running, moving, "idle")).chat.currentProvider).toBe("codex");
+    expect(ops(first)).toEqual(["start", "close"]);
+    expect(turns("codex")).toEqual(["slow", "two"]);
+  });
+
+  it("still refuses a second message in the chat whose turn is running", async () => {
+    const chatId = await newChat("codex");
+    const { gate } = await slowTurn("codex", chatId);
+    await running.call("keys.set", { provider: "codex", key: "sk-new" });
+
+    expect(await running.refused("chats.send", { chatId, text: "more" })).toMatchObject({
+      reason: "turn_running",
+    });
+    gate.open();
+  });
+
+  it("restarts once for two changes made during one turn, and uses the last key", async () => {
+    const chatId = await newChat("codex");
+    const { first, gate } = await slowTurn("codex", chatId);
+    await running.call("keys.set", { provider: "codex", key: "sk-one" });
+    await running.call("keys.set", { provider: "codex", key: "sk-two" });
+    gate.open();
+    await reaches(running, chatId, "idle");
+    await turn(chatId, "next");
+
+    expect(ops(first)).toEqual(["start", "close"]);
+    expect(supplied.get(built.codex.at(-1)!)).toEqual(["sk-two"]);
+  });
+
+  it("closes with the host while a turn runs and a message waits for the restart", async () => {
+    const chatId = await newChat("codex");
+    const other = await newChat("codex");
+    const { first } = await slowTurn("codex", chatId);
+    // The provider refuses to stop, so that only closing ends the turn.
+    vi.spyOn(first, "interrupt").mockRejectedValue(new Error("no"));
+    await running.call("keys.set", { provider: "codex", key: "sk-new" });
+    running.send({
+      kind: "request",
+      id: "waiting",
+      method: "chats.send",
+      params: { chatId: other, text: "never" },
+    });
+    await pause();
 
     await running.host.close();
 
     expect(ops(first)).toContain("close");
+    expect(turns("codex")).toEqual(["slow"]);
     expect(running.exit).toHaveBeenCalledWith(0);
   });
 });

@@ -109,7 +109,7 @@ describe("providers panel", () => {
 
     expect(field("Claude").value).toBe("");
     const alert = group("Claude").getByRole("alert").textContent;
-    expect(alert).toContain("not saved");
+    expect(alert).toContain("Could not confirm that the key was saved");
     expect(alert).toContain("Keychain");
     expect(group("Claude").getByText(SIGN_IN)).toBeDefined();
     expectNoMarker();
@@ -121,7 +121,9 @@ describe("providers panel", () => {
     type("Claude", MARKER);
     await click(button("Claude", "Save"));
 
-    expect(group("Claude").getByRole("alert").textContent).toContain("not saved");
+    expect(group("Claude").getByRole("alert").textContent).toContain(
+      "Could not confirm that the key was saved",
+    );
     expectNoMarker();
   });
 
@@ -167,8 +169,35 @@ describe("providers panel", () => {
     await click(button("Codex", "Remove"));
     await click(button("Codex", "Remove key"));
 
-    expect(group("Codex").getByRole("alert").textContent).toContain("not removed");
+    expect(group("Codex").getByRole("alert").textContent).toContain(
+      "Could not confirm that the key was removed",
+    );
     expect(group("Codex").getByText(API_KEY)).toBeDefined();
+  });
+
+  it.each([
+    ["save", false, API_KEY],
+    ["removal", true, SIGN_IN],
+  ])("does not contradict the status when a failed %s took effect", async (what, before, after) => {
+    const host = new FakeHost();
+    host.keys.codex = before;
+    await open(host);
+    host.fail(before ? "keys.remove" : "keys.set", KEYCHAIN_FAILED);
+    // The Keychain changes although the host reports a failure.
+    host.keys.codex = !before;
+    if (what === "save") {
+      type("Codex", MARKER);
+      await click(button("Codex", "Save"));
+    } else {
+      await click(button("Codex", "Remove"));
+      await click(button("Codex", "Remove key"));
+    }
+
+    expect(group("Codex").getByText(after)).toBeDefined();
+    const alert = group("Codex").getByRole("alert").textContent;
+    expect(alert).toContain("Could not confirm");
+    expect(alert).not.toMatch(/was not (saved|removed)/);
+    expectNoMarker();
   });
 
   it("says when the status cannot be read, and does not claim there is no key", async () => {
