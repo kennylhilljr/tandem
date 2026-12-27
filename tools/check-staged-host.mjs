@@ -2,7 +2,16 @@
 // key to list projects.
 // Usage: node tools/check-staged-host.mjs <staged folder>
 import { spawn, spawnSync } from "node:child_process";
-import { accessSync, constants, cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import {
+  accessSync,
+  constants,
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  statSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { createInterface } from "node:readline";
@@ -55,7 +64,19 @@ function checkSdk(copy) {
   for (const path of [sdk, program]) {
     if (!path.startsWith(copy + sep)) throw new Error(`${path} is outside the staged folder`);
   }
-  accessSync(program, constants.X_OK);
+  // import.meta.resolve() does not look whether the file it names exists.
+  requireFile(sdk, constants.R_OK, "a readable file");
+  requireFile(program, constants.X_OK, "an executable file");
+}
+
+function requireFile(path, access, wanted) {
+  try {
+    accessSync(path, access);
+    if (statSync(path).isFile()) return;
+  } catch {
+    // Reported below.
+  }
+  throw new Error(`${path} is not ${wanted}`);
 }
 
 // Starts the host with empty folders, asks for the projects, and closes its input.
