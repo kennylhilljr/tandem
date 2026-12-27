@@ -12,7 +12,8 @@
   },
   "scripts": {
     "dev": "npm run build --workspace host && tauri dev",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "build:app": "bash tools/build-app.sh"
   },
   "devDependencies": {
     "@tauri-apps/cli": "2.13.1",

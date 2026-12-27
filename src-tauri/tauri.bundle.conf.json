@@ -1,0 +1,12 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "build": {
+    "beforeBuildCommand": null
+  },
+  "bundle": {
+    "resources": {
+      "../build/stage/host": "host",
+      "../build/stage/node_modules": "node_modules"
+    }
+  }
+}
