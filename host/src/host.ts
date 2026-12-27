@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { basename, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
-import type { Provider } from "./adapters/contract.js";
+import type { Provider, ProviderAdapter } from "./adapters/contract.js";
 import type { AdapterParts, AdapterSet } from "./adapters/registry.js";
 import { AskInChat } from "./approvals/ask-in-chat.js";
 import { MoveError } from "./chat/move.js";
@@ -99,8 +99,12 @@ export function createHost(options: HostOptions): Host {
   const restarts = new Map<Provider, Promise<void>>();
   // Messages handed to the chat service that no provider has accepted or refused yet.
   const sending = new Set<{ chatId: string; over: Promise<unknown> }>();
-  // The last request of each chat to stage or cancel a move, while it is under way.
-  const staging = new Map<string, Promise<unknown>>();
+  // Adapters whose restart failed. A stand-in takes their place until another try succeeds.
+  const failed = new Map<Provider, { old: ProviderAdapter; closed: boolean }>();
+  // The provider each chat's next message goes to once the changes of its move under way are over.
+  const choosing = new Map<string, Promise<Provider>>();
+  // Called when a chat's move has changed, for messages that wait for a restart.
+  const waiting = new Set<{ chatId: string; wake: () => void }>();
 
   function findProject(id: string): Project {
     const project = store.getProject(id);
@@ -159,51 +163,80 @@ export function createHost(options: HostOptions): Host {
   const uses = (chat: Chat, provider: Provider) =>
     chat.currentProvider === provider || chat.stagedProvider === provider;
 
+  const targetOf = (chat: Chat) => chat.stagedProvider ?? chat.currentProvider;
+
   // A provider's process may hold the key it started with until it exits, so a key change replaces
-  // the adapter. `sendMessage` starts no turn on the provider until this is over.
-  function restart(provider: Provider): void {
-    const old = adapters.get(provider);
-    // A restart still under way has started no turn since the change, so it covers this one too.
-    if (closing || !old || restarts.has(provider)) return;
+  // the adapter. `sendMessage` starts no turn on the provider until this is over. If the old adapter
+  // does not close or no new one can be made, the provider stays unavailable until a later try.
+  function restart(provider: Provider): Promise<void> {
+    // One still under way has started no turn since the change, so it covers this one too.
+    const underWay = restarts.get(provider);
+    if (underWay) return underWay;
+    const old = failed.get(provider)?.old ?? adapters.get(provider);
+    if (closing || !old) return Promise.resolve();
+    let closed = failed.get(provider)?.closed ?? false;
     const using = allChats().filter((chat) => uses(chat, provider));
     const turnsOver = using.map(async ({ id }) => {
       const sent = [...sending].filter(({ chatId }) => chatId === id);
       await Promise.allSettled(sent.map(({ over }) => over));
-      // A chat that has just moved away no longer matters.
-      if (uses(findChat(id), provider)) await service.settled(id);
+      // A move is over by now, so only a turn on the chat's own provider matters.
+      if (findChat(id).currentProvider === provider) await service.settled(id);
     });
     const replace = async () => {
       await Promise.allSettled(turnsOver);
       try {
-        await old.close();
+        if (!closed) await old.close();
+        closed = true;
+        if (closing) return;
+        const fresh = buildAdapters().adapters.get(provider);
+        if (!fresh) throw new Error(`no adapter for ${provider}`);
+        adapters.set(provider, fresh);
+        failed.delete(provider);
       } catch (error) {
-        logger.error("a replaced adapter did not close", error);
+        logger.error("a provider could not be restarted", error);
+        adapters.set(provider, unavailable(provider));
+        failed.set(provider, { old, closed });
+      } finally {
+        restarts.delete(provider);
       }
-      try {
-        const fresh = closing ? undefined : buildAdapters().adapters.get(provider);
-        if (fresh) adapters.set(provider, fresh);
-      } catch (error) {
-        logger.error("an adapter could not be replaced", error);
-      }
-      restarts.delete(provider);
     };
-    restarts.set(provider, replace());
+    const restarting = replace();
+    restarts.set(provider, restarting);
+    return restarting;
   }
 
   // Sends a message once none of the providers it needs is restarting. While it waits nothing is
   // stored, and the chat stays idle. The last check and the send happen with no await between them.
   async function sendMessage(chatId: string, text: string): Promise<void> {
+    // A move asked for earlier still counts. One asked for later must not redirect the message.
+    const earlier = choosing.get(chatId);
+    const to = earlier ? await earlier : targetOf(findChat(chatId));
+    // A failed restart is tried again once for each message.
+    const tried = new Set<Provider>();
     for (;;) {
-      const chat = findChat(chatId);
-      const restarting = [...restarts].find(([provider]) => uses(chat, provider))?.[1];
-      // Refused as it always is during a turn, and not sent when that turn ends.
-      if (restarting && isBusy(chat) && !staging.has(chatId)) throw new HostError("turn_running");
-      // A move asked for earlier may still change which providers are needed.
-      const wait = staging.get(chatId) ?? restarting;
-      if (!wait) break;
-      await wait.catch(() => {});
       if (closing) throw new Error("the host is closing");
+      const change = choosing.get(chatId);
+      if (change) {
+        await change;
+        continue;
+      }
+      const chat = findChat(chatId);
+      if (targetOf(chat) !== to) throw new HostError("provider_failed");
+      const needed = [...adapters.keys()].filter((provider) => uses(chat, provider));
+      let restarting = needed.map((provider) => restarts.get(provider)).find(Boolean);
+      // Refused as it always is during a turn, and not sent when that turn ends.
+      if (restarting && isBusy(chat)) throw new HostError("turn_running");
+      const again = needed.find((provider) => failed.has(provider) && !tried.has(provider));
+      if (!restarting && again && !isBusy(chat)) {
+        tried.add(again);
+        restarting = restart(again);
+      }
+      if (!restarting) break;
+      await untilMoveChanges(chatId, restarting);
     }
+    // Only the provider that would take the turn matters. A move away from one that is unavailable
+    // goes on, with a plain extract in place of its summary.
+    if (failed.has(to)) throw new HostError("provider_failed");
     const over = service.send(chatId, text);
     const entry = { chatId, over };
     sending.add(entry);
@@ -214,13 +247,27 @@ export function createHost(options: HostOptions): Host {
     }
   }
 
+  // Resolves when `work` is over, or earlier if the chat's move changes.
+  async function untilMoveChanges(chatId: string, work: Promise<void>): Promise<void> {
+    let wake!: () => void;
+    const changed = new Promise<void>((resolve) => (wake = resolve));
+    const entry = { chatId, wake };
+    waiting.add(entry);
+    await Promise.race([work, changed]);
+    waiting.delete(entry);
+  }
+
   async function changeMove(chatId: string, change: () => Promise<Chat>): Promise<Chat> {
+    const before = choosing.get(chatId) ?? targetOf(findChat(chatId));
     const result = change();
-    staging.set(chatId, result);
+    // A change that is refused leaves the choice as it was.
+    const chosen = result.then(targetOf, () => before);
+    choosing.set(chatId, chosen);
     try {
       return await result;
     } finally {
-      if (staging.get(chatId) === result) staging.delete(chatId);
+      if (choosing.get(chatId) === chosen) choosing.delete(chatId);
+      for (const entry of waiting) if (entry.chatId === chatId) entry.wake();
     }
   }
 
@@ -229,7 +276,7 @@ export function createHost(options: HostOptions): Host {
     try {
       await change();
     } finally {
-      restart(provider);
+      void restart(provider);
     }
     return null;
   }
@@ -337,7 +384,8 @@ export function createHost(options: HostOptions): Host {
     const running = allChats().filter(isBusy);
     const interrupted = Promise.allSettled(running.map(({ id }) => service.interrupt(id)));
     await Promise.race([interrupted, delay(INTERRUPT_MS, undefined, { ref: false })]);
-    await Promise.allSettled([...adapters.values()].map(async (adapter) => adapter.close()));
+    const open = [...adapters.values(), ...[...failed.values()].map(({ old }) => old)];
+    await Promise.allSettled(open.map(async (adapter) => adapter.close()));
     // Closing an adapter ends what an interrupt could not.
     await Promise.allSettled([...running.map(({ id }) => service.settled(id)), ...writes]);
     store.close();
@@ -386,6 +434,21 @@ export function createHost(options: HostOptions): Host {
     pushChat(store.updateChat(event.chatId, { title: titleOf(event.body.text) }));
   });
   return { logger, close };
+}
+
+// Holds the place of an adapter that could not be restarted, so that nothing reaches the old one.
+function unavailable(provider: Provider): ProviderAdapter {
+  const refuse = () => Promise.reject(new Error("the provider could not be restarted"));
+  return {
+    provider,
+    start: refuse,
+    send: refuse,
+    resume: refuse,
+    fork: refuse,
+    summarize: refuse,
+    interrupt: async () => {},
+    close: async () => {},
+  };
 }
 
 // Gives each failure the reason the UI can show. Only the log, which is redacted, gets the rest.

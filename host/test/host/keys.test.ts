@@ -13,7 +13,11 @@ let built: Record<Provider, FakeAdapter[]>;
 // The key each turn was given, by adapter.
 let supplied: Map<FakeAdapter, (string | undefined)[]>;
 
+// Stands in for the next builds when set.
+let brokenBuild: (() => AdapterSet) | undefined;
+
 function buildAdapters({ supplierFor }: AdapterParts): AdapterSet {
+  if (brokenBuild) return brokenBuild();
   const build = (provider: Provider) => {
     const keys: (string | undefined)[] = [];
     const keySupplier = async () => {
@@ -40,6 +44,7 @@ beforeEach(() => {
   folder = makeFolder();
   built = { claude: [], codex: [] };
   supplied = new Map();
+  brokenBuild = undefined;
   running = startHost(folder.data, { adapters: buildAdapters });
 });
 
@@ -256,5 +261,138 @@ describe("key changes", () => {
     expect(ops(first)).toContain("close");
     expect(turns("codex")).toEqual(["slow"]);
     expect(running.exit).toHaveBeenCalledWith(0);
+  });
+
+  describe("a restart that fails", () => {
+    async function expectRefused(chatId: string) {
+      expect(await running.refused("chats.send", { chatId, text: "refused" })).toMatchObject({
+        reason: "provider_failed",
+      });
+      const { chat, events } = await running.call("chats.get", { chatId });
+      expect(chat.status).toBe("idle");
+      expect(JSON.stringify(events)).not.toContain("refused");
+    }
+
+    it("starts no turn while the old adapter cannot be closed, and tries again", async () => {
+      const waiting = await newChat("codex");
+      const busy = await newChat("codex");
+      const claude = await newChat("claude");
+      const { first, gate } = await slowTurn("codex", busy);
+      const close = vi.spyOn(first, "close").mockRejectedValue(new Error("still running"));
+      await running.call("keys.set", { provider: "codex", key: "sk-new" });
+      const refused = expectRefused(waiting);
+      await pause();
+      gate.open();
+
+      await refused;
+      await expectRefused(waiting);
+      expect(turns("codex")).toEqual(["slow"]);
+      expect(built.codex).toHaveLength(1);
+      await turn(claude, "one");
+
+      close.mockRestore();
+      await turn(waiting, "later");
+      expect(ops(first)).toEqual(["start", "close"]);
+      expect(turns("codex")).toEqual(["slow", "later"]);
+      expect(supplied.get(built.codex.at(-1)!)).toEqual(["sk-new"]);
+    });
+
+    it.each<[string, () => AdapterSet]>([
+      [
+        "cannot be built",
+        () => {
+          throw new Error("no adapter");
+        },
+      ],
+      ["is missing", () => ({ adapters: new Map(), shared: { mcpServers: [] } })],
+    ])("refuses messages while the new adapter %s, and tries again", async (_name, build) => {
+      const chatId = await newChat("codex");
+      await turn(chatId, "one");
+      const [first] = built.codex;
+      brokenBuild = build;
+      await running.call("keys.set", { provider: "codex", key: "sk-new" });
+
+      await expectRefused(chatId);
+      await expectRefused(chatId);
+
+      brokenBuild = undefined;
+      await turn(chatId, "two");
+      expect(ops(first)).toEqual(["start", "close"]);
+      expect(turns("codex")).toEqual(["one", "two"]);
+    });
+
+    it("still lets a chat move away from the provider", async () => {
+      const chatId = await newChat("codex");
+      await turn(chatId, "one");
+      const [first] = built.codex;
+      vi.spyOn(first!, "close").mockRejectedValue(new Error("still running"));
+      await running.call("keys.set", { provider: "codex", key: "sk-new" });
+      await expectRefused(chatId);
+
+      await running.call("chats.stageMove", { chatId, provider: "claude" });
+      const { chat } = await turn(chatId, "two");
+
+      expect(chat.currentProvider).toBe("claude");
+      expect(turns("claude")).toEqual(["two"]);
+      expect(turns("codex")).toEqual(["one"]);
+    });
+  });
+
+  describe("a message that waits for a restart", () => {
+    // A Claude chat with a message on its way to Codex, which is restarting.
+    async function waitingMove() {
+      const busy = await newChat("codex");
+      const chatId = await newChat("claude");
+      const { gate } = await slowTurn("codex", busy);
+      await running.call("chats.stageMove", { chatId, provider: "codex" });
+      await running.call("keys.set", { provider: "codex", key: "sk-new" });
+      const refused = running.refused("chats.send", { chatId, text: "for codex" });
+      await pause();
+      return { chatId, gate, refused };
+    }
+
+    it("is refused, not sent to the other provider, when its move is cancelled", async () => {
+      const { chatId, gate, refused } = await waitingMove();
+
+      await running.call("chats.cancelMove", { chatId });
+
+      // At once, although the restart is not over.
+      expect(await refused).toMatchObject({ reason: "provider_failed" });
+      gate.open();
+      await pause();
+      expect(turns("claude")).toEqual([]);
+      expect(turns("codex")).toEqual(["slow"]);
+      expect((await running.call("chats.get", { chatId })).events).toEqual([]);
+      await turn(chatId, "for claude");
+      expect(turns("claude")).toEqual(["for claude"]);
+    });
+
+    it("is refused when a move is staged after it", async () => {
+      const busy = await newChat("codex");
+      const chatId = await newChat("codex");
+      const { gate } = await slowTurn("codex", busy);
+      await running.call("keys.set", { provider: "codex", key: "sk-new" });
+      const refused = running.refused("chats.send", { chatId, text: "for codex" });
+      await pause();
+
+      await running.call("chats.stageMove", { chatId, provider: "claude" });
+
+      expect(await refused).toMatchObject({ reason: "provider_failed" });
+      gate.open();
+      await pause();
+      expect(turns("claude")).toEqual([]);
+      expect(turns("codex")).toEqual(["slow"]);
+    });
+
+    it("is sent when a later change leaves its provider the same", async () => {
+      const { chatId, gate, refused } = await waitingMove();
+
+      await running.call("chats.stageMove", { chatId, provider: "codex" });
+      gate.open();
+
+      expect(await refused).toBeUndefined();
+      await reaches(running, chatId, "idle");
+      expect(turns("codex")).toEqual(["slow", "for codex"]);
+    });
   });
 });
