@@ -296,3 +296,13 @@ Choices made while building `ui/src/providers/ProvidersPanel.tsx` and the key ha
 - After a reported failure the panel says that the change could not be confirmed, not that it did not happen. The status is read again and shows what is stored.
 - The panel shows fixed sentences for errors and never the text of one. The host reports every Keychain failure with the same reason, so the panel names the likely causes together.
 - `keys.status` answers for both providers at once. If either key cannot be read, the panel says that neither status is known.
+
+## When a move counts as started (issue 55)
+
+A provider can accept a turn and fail at once, for example when it is signed out. This replaces the point at which a move is written in contradiction 3 and in "Carrying out a staged move (issue 23)".
+
+- A move is written at the incoming provider's first sign of work: a message, a tool, a file change, an approval request, or a turn that completes. The chat stays `moving` until then, and `chats.send` does not resolve.
+- A turn that fails or is stopped before that does not move the chat. No segment, packet, divider or user message is written, the move stays staged, and `chats.send` fails with `provider_failed`.
+- So Stop during this wait gives the move up. This replaces stopping the new turn once it is accepted. If the provider refuses to stop, the error is shown and the wait goes on.
+- An error after any work leaves the move in place.
+- The incoming provider's conversation may keep a message that Tandem did not record. A new conversation is dropped, and an earlier one is caught up again from the same point on the next move.

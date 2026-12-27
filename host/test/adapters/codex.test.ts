@@ -7,6 +7,8 @@ import type { ApprovalDecision, Turn, TurnInput } from "../../src/adapters/contr
 import type { AgentEvent, ApprovalRequest } from "../../src/adapters/events.js";
 import type { CodexChild } from "../../src/adapters/codex/process.js";
 import * as t from "./codex-transcripts.js";
+import { FakeAdapter } from "../fakes/fake-adapter.js";
+import { makeFolder, reaches, say, startHost } from "../host/harness.js";
 
 class Child extends EventEmitter {
   readonly stdin = new PassThrough();
@@ -534,5 +536,60 @@ describe("Codex adapter", () => {
     await adapter.close();
     expect(bare(await drain(turn))).toEqual([done("interrupted")]);
     await expect(adapter.start(turnInput())).rejects.toThrow("closed");
+  });
+});
+
+describe("a move to Codex", () => {
+  // TDM-MOVE-001, PRD-04: a provider that does no work has not started.
+  it("stays on the current provider when Codex accepts the turn and is signed out", async () => {
+    const folder = makeFolder();
+    const failure = { message: "401 not signed in" };
+    const { adapter, finished } = setup([
+      [
+        ...t.handshake,
+        ...t.threadStart(2, "t1"),
+        { client: { id: 3, method: "turn/start", params: { threadId: "t1" } } },
+        { server: { id: 3, result: { turn: { id: "u1", status: "inProgress" } } } },
+        t.notice("error", { threadId: "t1", turnId: "u1", willRetry: false, error: failure }),
+        t.turnCompleted("t1", "u1", "failed", failure),
+      ],
+    ]);
+    const claude = new FakeAdapter("claude");
+    const running = startHost(folder.data, {
+      adapters: () => ({
+        adapters: new Map<"claude" | "codex", CodexAdapter | FakeAdapter>([
+          ["claude", claude],
+          ["codex", adapter],
+        ]),
+        shared: { mcpServers: [] },
+      }),
+    });
+    try {
+      const project = await running.call("projects.add", { repoPath: folder.repo });
+      const { id: chatId } = await running.call("chats.create", {
+        projectId: project.id,
+        provider: "claude",
+      });
+      claude.script({ steps: [say("ok")] });
+      await running.call("chats.send", { chatId, text: "first" });
+      await reaches(running, chatId, "idle");
+      await running.call("chats.stageMove", { chatId, provider: "codex" });
+
+      const refused = await running.refused("chats.send", { chatId, text: "carry on" });
+
+      expect(refused).toMatchObject({ reason: "provider_failed" });
+      const { chat, segments, events } = await reaches(running, chatId, "idle");
+      expect(chat).toMatchObject({ currentProvider: "claude", stagedProvider: "codex" });
+      expect(segments).toMatchObject([{ provider: "claude" }]);
+      expect(events.map((event) => event.type)).not.toContain("provider_moved");
+      expect(events.at(-1)).toMatchObject({
+        type: "error",
+        body: { message: "could not move: 401 not signed in" },
+      });
+      await finished();
+    } finally {
+      await running.host.close();
+      folder.remove();
+    }
   });
 });

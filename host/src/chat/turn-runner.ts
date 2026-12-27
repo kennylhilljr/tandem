@@ -20,6 +20,9 @@ export type TurnEvent = NewEvent extends infer E
 export type TurnRecorder = {
   // Commits the event and any new status together, then publishes them.
   record(event: TurnEvent, status?: ChatStatus): void;
+  // Takes the error for a refused stop, which unlike other errors does not end the turn. `record`
+  // takes it when this is missing.
+  recordRefusedStop?(event: TurnEvent): void;
   saveRef(ref: string): void;
   // The turn is over: the chat can take another one and returns to idle.
   finish(): void;
@@ -226,7 +229,10 @@ export class TurnRunner {
         this.#stopping = false;
         try {
           const message = `could not stop: ${text(error)}`;
-          this.#options.recorder.record({ type: "error", body: { message } });
+          const refused: TurnEvent = { type: "error", body: { message } };
+          const { recorder } = this.#options;
+          if (recorder.recordRefusedStop) recorder.recordRefusedStop(refused);
+          else recorder.record(refused);
         } catch {
           // The store cannot take the error either.
         }
