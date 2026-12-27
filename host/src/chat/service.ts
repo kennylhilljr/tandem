@@ -270,7 +270,6 @@ export class ChatService {
 
   #move(chat: Chat, provider: Provider, message: string): ProviderMove {
     const chatId = chat.id;
-    const target = this.#adapter(provider);
     const outgoing = this.#adapters.get(chat.currentProvider);
     this.#store.updateChat(chatId, { status: "moving" });
     const move = new ProviderMove({
@@ -280,7 +279,9 @@ export class ChatService {
       shared: this.#shared,
       chat,
       message,
-      target,
+      to: provider,
+      // A missing adapter fails inside the move, like a start that is refused.
+      target: this.#adapters.get(provider),
       summarizer: outgoing
         ? this.#summarizerFor(outgoing)
         : // The packet then holds a plain extract.
@@ -291,7 +292,8 @@ export class ChatService {
       },
       publish: (events) => {
         const added = events.map((event): ChatUpdate => ({ type: "event_added", event }));
-        this.#publish(...added, this.#changed(chatId));
+        // The chat goes first, as on a plain send: a listener to the message may retitle it.
+        this.#publish(this.#changed(chatId), ...added);
       },
     });
     this.#moves.set(chatId, move);

@@ -1,7 +1,7 @@
 // Carries out a staged provider move on the next send (PRD-04). The incoming provider is asked
 // first, and nothing of the move is written until it accepts. It never branches on a provider name.
 import { randomUUID } from "node:crypto";
-import type { ProviderAdapter, SharedContext } from "../adapters/contract.js";
+import type { Provider, ProviderAdapter, SharedContext } from "../adapters/contract.js";
 import type { ApprovalDecider } from "../approvals/decider.js";
 import type { Store } from "../store/store.js";
 import type { Chat, EventRecord, PacketKind, Segment } from "../store/types.js";
@@ -28,14 +28,15 @@ export type MoveOptions = {
   // The chat as it was before the move, with its staged provider.
   chat: Chat;
   message: string;
-  // The adapter of the staged provider.
-  target: ProviderAdapter;
+  // The staged provider, and its adapter if it has one.
+  to: Provider;
+  target: ProviderAdapter | undefined;
   // Writes the summary for the outgoing provider.
   summarizer: Summarizer;
   // Records what the new segment's turn does once the move is written.
   recorderFor(segmentId: string): TurnRecorder;
   onTurn(turn: TurnRunner): void;
-  // Publishes events written here, followed by the chat.
+  // Publishes the chat, followed by the events written here.
   publish(events: EventRecord[]): void;
 };
 
@@ -62,18 +63,21 @@ export class ProviderMove {
   }
 
   async #run(): Promise<void> {
-    const { store, chat, target, message, shared, decider } = this.#options;
+    const { store, chat, to, message, shared, decider } = this.#options;
     // Lets the caller finish publishing that the chat is moving.
     await Promise.resolve();
 
+    let target: ProviderAdapter;
     let current: Segment | undefined;
     let earlier: Segment | undefined;
     let packet: Packet | undefined;
     try {
       const segments = store.listSegments(chat.id);
       current = segments.at(-1);
+      if (!this.#options.target) throw new Error(`no adapter for ${to}`);
+      target = this.#options.target;
       earlier = segments.findLast(
-        (segment) => segment.provider === target.provider && segment.providerRef !== null,
+        (segment) => segment.provider === to && segment.providerRef !== null,
       );
       // A chat that no provider has worked in has nothing to hand off.
       if (current) packet = await this.#unlessStopped(() => this.#packet(earlier));
@@ -129,13 +133,22 @@ export class ProviderMove {
   }
 
   async #packet(earlier: Segment | undefined): Promise<Packet> {
-    const { store, worktrees, chat, summarizer } = this.#options;
+    const { store, worktrees, chat } = this.#options;
     const gitState = await worktrees.gitState(chat.worktreePath, chat.baseCommit);
+    // The move may have been given up meanwhile, and the chat may be doing something else.
+    if (this.#stopRequested) throw stopped();
     const all = store.listEvents(chat.id);
     const kind: PacketKind = earlier ? "catch_up" : "handoff";
     const events = earlier
       ? all.slice(all.findIndex((event) => event.id === earlier.endEventId) + 1)
       : all;
+    // A call already made cannot be cancelled, but a stopped move makes no more of them.
+    const summarizer: Summarizer = {
+      summarize: async (input) => {
+        if (this.#stopRequested) throw stopped();
+        return this.#options.summarizer.summarize(input);
+      },
+    };
     return buildPacket({ kind, events, gitState, summarizer, cwd: chat.worktreePath });
   }
 
@@ -155,9 +168,8 @@ export class ProviderMove {
     ref: string,
     packet: Packet | undefined,
   ): EventRecord[] {
-    const { store, chat, target, message } = this.#options;
+    const { store, chat, to, message } = this.#options;
     const chatId = chat.id;
-    const to = target.provider;
     return store.transaction(() => {
       const events: EventRecord[] = [];
       if (current) {

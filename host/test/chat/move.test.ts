@@ -4,7 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Provider, Turn, TurnInput } from "../../src/adapters/contract.js";
 import type { ApprovalRequest } from "../../src/adapters/events.js";
 import { renderPacket, type Packet } from "../../src/chat/packet.js";
-import { createGate, type Call, type FakeAdapter } from "../fakes/fake-adapter.js";
+import { WorktreeManager } from "../../src/worktrees/manager.js";
+import { createGate, FakeAdapter, type Call } from "../fakes/fake-adapter.js";
 import { makeFolder, reaches, say, startHost, type Running } from "../host/harness.js";
 
 const request: ApprovalRequest = { requestId: "r1", kind: "command", command: "ls", cwd: "/work" };
@@ -15,8 +16,8 @@ let started: Running[];
 let running: Running;
 let chatId: string;
 
-function start(): Running {
-  const next = startHost(folder.data);
+function start(options: Parameters<typeof startHost>[1] = {}): Running {
+  const next = startHost(folder.data, options);
   started.push(next);
   return next;
 }
@@ -176,6 +177,20 @@ describe("moving on the next send", () => {
     expect(turns(running.fakes.codex)[0]).not.toHaveProperty("seed");
   });
 
+  it("leaves the pushed chat with its title while the first turn runs", async () => {
+    await stage("codex");
+    const gate = createGate();
+    running.fakes.codex.script({ steps: [{ wait: gate }] });
+
+    await send("hello");
+    await gate.reached;
+
+    const pushed = running.pushes().filter((push) => push.type === "chat_changed");
+    expect(pushed.at(-1)).toMatchObject({ chat: { status: "running", title: "hello" } });
+    gate.open();
+    await idle();
+  });
+
   it("passes approvals to the user only after the move is written", async () => {
     await turn(DECISION);
     await stage("codex");
@@ -260,6 +275,65 @@ describe("a move does not overlap a turn or an approval", () => {
   });
 });
 
+describe("a stopped move does no more work", () => {
+  it("starts no summary or turn when stopped while the git state is read", async () => {
+    for (let i = 0; i < 7; i += 1) await turn(`step ${i}`);
+    await stage("codex");
+    const gate = createGate();
+    const read = WorktreeManager.prototype.gitState;
+    let reading: Promise<unknown> | undefined;
+    vi.spyOn(WorktreeManager.prototype, "gitState").mockImplementation(async function (
+      this: WorktreeManager,
+      ...args
+    ) {
+      gate.arrive();
+      await gate.opened;
+      const result = read.apply(this, args);
+      reading = result;
+      return result;
+    });
+    const moving = refusedSend("carry on");
+    await gate.reached;
+
+    await running.call("chats.interrupt", { chatId });
+    await moving;
+    gate.open();
+    await vi.waitFor(() => expect(reading).toBeDefined());
+    await reading;
+    // Lets whatever the abandoned move would do next run.
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(running.fakes.claude.calls.filter((call) => call.op === "summarize")).toEqual([]);
+    expect(running.fakes.codex.calls).toEqual([]);
+  });
+
+  it("starts no further summary part once stopped", async () => {
+    // Two older turns that together need two summarizer calls.
+    for (let i = 0; i < 2; i += 1) await turn(`${i}`.repeat(60_000));
+    for (let i = 0; i < 6; i += 1) await turn(`step ${i}`);
+    await stage("codex");
+    const gate = createGate();
+    let parts = 0;
+    let first: Promise<string> | undefined;
+    running.fakes.claude.summarize = () => {
+      parts += 1;
+      gate.arrive();
+      first = gate.opened.then(() => "short");
+      return first;
+    };
+    const moving = refusedSend("carry on");
+    await gate.reached;
+
+    await running.call("chats.interrupt", { chatId });
+    await moving;
+    gate.open();
+    await first;
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(parts).toBe(1);
+  });
+});
+
 describe("a move that does not happen", () => {
   it("keeps the provider and the staged move when the start fails, and can be retried", async () => {
     await turn(DECISION);
@@ -271,6 +345,22 @@ describe("a move that does not happen", () => {
 
     await send("carry on");
     expect((await idle()).chat).toMatchObject({ currentProvider: "codex", stagedProvider: null });
+  });
+
+  it("records the failure when the staged provider has no adapter", async () => {
+    await turn(DECISION);
+    await stage("codex");
+    await running.host.close();
+    running = start({
+      adapters: () => ({
+        adapters: new Map([["claude", new FakeAdapter("claude")]]),
+        shared: { mcpServers: [] },
+      }),
+    });
+
+    expect(await refusedSend("carry on")).toMatchObject({ reason: "provider_failed" });
+
+    await expectNotMoved(/could not move: no adapter for codex/);
   });
 
   it("interrupts the new turn when the move cannot be written", async () => {
