@@ -1,4 +1,4 @@
-// The Codex adapter (PRD-02), on one `codex app-server` child. See docs/decisions/codex-adapter.md.
+// The Codex adapter (PRD-02), on one `codex app-server` child. See "Codex adapter" in docs/decisions.md.
 import { spawn as spawnChild } from "node:child_process";
 import type {
   AdapterOptions,
