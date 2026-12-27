@@ -112,15 +112,15 @@ describe("staging a move in a chat with no turn", () => {
     expect(await stage()).toMatchObject({ status: "interrupted", stagedProvider: "codex" });
   });
 
-  it("keeps a staged move across a host restart, and still refuses to send with it", async () => {
+  it("keeps a staged move across a host restart, and makes it on the next send", async () => {
     await stage();
     await running.host.close();
     running = start();
 
     expect((await detail()).chat.stagedProvider).toBe("codex");
-    expect(await running.refused("chats.send", { chatId, text: "go" })).toMatchObject({
-      reason: "not_available",
-    });
+    await send("go");
+    const moved = await reaches(running, chatId, "idle");
+    expect(moved.chat).toMatchObject({ currentProvider: "codex", stagedProvider: null });
   });
 
   it("refuses to stage or cancel while the chat is moving", async () => {

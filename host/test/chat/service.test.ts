@@ -217,13 +217,25 @@ describe("createChat and send", () => {
     expect(store.listSegments(chat.id)).toMatchObject([{ providerRef: "claude-ref-1" }]);
   });
 
-  it("refuses a send while a move is staged", async () => {
+  it("moves to the staged provider on the next send", async () => {
     const chat = await create();
     await service.settled(chat.id);
     store.updateChat(chat.id, { stagedProvider: "codex" });
 
-    await expect(service.send(chat.id, "go")).rejects.toMatchObject({ code: "move_not_available" });
-    expect(types(chat.id)).toEqual(["user_message", "turn_done"]);
+    await service.send(chat.id, "go");
+    await service.settled(chat.id);
+
+    expect(types(chat.id)).toEqual([
+      "user_message",
+      "turn_done",
+      "provider_moved",
+      "user_message",
+      "turn_done",
+    ]);
+    expect(store.getChat(chat.id)).toMatchObject({
+      currentProvider: "codex",
+      stagedProvider: null,
+    });
   });
 
   it("keeps one chat's failure away from another, and counts a cut stream as an error", async () => {

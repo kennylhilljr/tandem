@@ -7,8 +7,10 @@ import type { Store } from "../store/store.js";
 import type { Chat, ChatStatus, EventRecord, Segment } from "../store/types.js";
 import type { WhenRunning } from "../protocol/types.js";
 import type { WorktreeManager } from "../worktrees/manager.js";
+import { ProviderMove } from "./move.js";
 import { cancelMove, ChatQueue, stageMove, type StagingChat } from "./staging.js";
-import { TurnRunner, type TurnEvent } from "./turn-runner.js";
+import { AdapterSummarizer, type Summarizer } from "./summarizer.js";
+import { TurnRunner, type TurnEvent, type TurnRecorder } from "./turn-runner.js";
 
 export type ChatUpdate =
   | { type: "event_added"; event: EventRecord }
@@ -20,8 +22,7 @@ export type ChatErrorCode =
   | "unknown_provider"
   | "empty_message"
   | "turn_running"
-  | "approval_pending"
-  | "move_not_available";
+  | "approval_pending";
 
 export class ChatError extends Error {
   constructor(
@@ -39,6 +40,8 @@ export type ChatServiceOptions = {
   decider: ApprovalDecider;
   adapters: ReadonlyMap<Provider, ProviderAdapter>;
   shared?: SharedContext;
+  // Writes packet summaries with the outgoing provider's adapter.
+  summarizerFor?: (adapter: ProviderAdapter) => Summarizer;
 };
 
 const TITLE_LENGTH = 80;
@@ -51,7 +54,10 @@ export class ChatService {
   readonly #decider: ApprovalDecider;
   readonly #adapters: ReadonlyMap<Provider, ProviderAdapter>;
   readonly #shared: SharedContext;
+  readonly #summarizerFor: (adapter: ProviderAdapter) => Summarizer;
   readonly #turns = new Map<string, TurnRunner>();
+  // Moves the provider has not yet accepted.
+  readonly #moves = new Map<string, ProviderMove>();
   readonly #queue = new ChatQueue();
   readonly #listeners = new Set<(update: ChatUpdate) => void>();
   readonly #outbox: ChatUpdate[] = [];
@@ -63,6 +69,8 @@ export class ChatService {
     this.#decider = options.decider;
     this.#adapters = options.adapters;
     this.#shared = options.shared ?? { mcpServers: [] };
+    this.#summarizerFor =
+      options.summarizerFor ?? ((adapter) => new AdapterSummarizer(adapter));
   }
 
   // Returns the function that ends the subscription.
@@ -122,26 +130,25 @@ export class ChatService {
     return this.#chat(chatId);
   }
 
-  // Resolves once the provider has accepted or refused the turn, which then runs on.
+  // Resolves once the provider has accepted or refused the turn, which then runs on. With a staged
+  // move, rejects when the chat did not move, so that the caller keeps the message.
   async send(chatId: string, message: string): Promise<Chat> {
-    // The queue is left as soon as the turn has started, so that it can be stopped.
+    // The queue is left as soon as the turn or move has started, so that it can be stopped.
     const turn = await this.#queue.run(chatId, () => this.#send(chatId, message));
     await turn.accepted;
     return this.#chat(chatId);
   }
 
-  #send(chatId: string, message: string): TurnRunner {
+  #send(chatId: string, message: string): { accepted: Promise<void> } {
     const chat = this.#chat(chatId);
     if (chat.status === "awaiting_approval" || this.#decider.pending(chatId).length > 0) {
       throw new ChatError("approval_pending", "answer the pending approval first");
     }
-    if (this.#turns.has(chatId) || BUSY.includes(chat.status)) {
+    if (this.#active(chatId) || BUSY.includes(chat.status)) {
       throw new ChatError("turn_running", "a turn is already running in this chat");
     }
-    if (chat.stagedProvider !== null) {
-      throw new ChatError("move_not_available", "moving a chat is not available yet");
-    }
     checkMessage(message);
+    if (chat.stagedProvider !== null) return this.#move(chat, chat.stagedProvider, message);
     const current = this.#store.listSegments(chatId).at(-1);
     const adapter = this.#adapter(current?.provider ?? chat.currentProvider);
 
@@ -185,12 +192,16 @@ export class ChatService {
   async #interrupt(chatId: string): Promise<void> {
     this.#chat(chatId);
     const turn = this.#turns.get(chatId);
-    if (turn === undefined) this.#decider.cancelAll(chatId);
-    else await turn.interrupt();
+    const move = this.#moves.get(chatId);
+    if (turn !== undefined) return turn.interrupt();
+    if (move === undefined) return this.#decider.cancelAll(chatId);
+    move.stop();
+    await move.accepted.catch(() => {});
   }
 
   // Resolves when the chat has no turn running.
   async settled(chatId: string): Promise<void> {
+    await this.#moves.get(chatId)?.accepted.catch(() => {});
     await this.#turns.get(chatId)?.done;
   }
 
@@ -199,7 +210,7 @@ export class ChatService {
     const errors: unknown[] = [];
     for (const project of this.#store.listProjects()) {
       for (const chat of this.#store.listChats(project.id)) {
-        if (!BUSY.includes(chat.status) || this.#turns.has(chat.id)) continue;
+        if (!BUSY.includes(chat.status) || this.#active(chat.id)) continue;
         try {
           const event = this.#store.transaction(() => {
             const segment = this.#store.listSegments(chat.id).at(-1);
@@ -210,7 +221,9 @@ export class ChatService {
               chatId: chat.id,
               segmentId: segment.id,
               type: "turn_interrupted",
-              body: { reason: "the app closed during the turn" },
+              body: {
+                reason: `the app closed during the ${chat.status === "moving" ? "move" : "turn"}`,
+              },
             });
           });
           if (event) this.#publish({ type: "event_added", event });
@@ -227,7 +240,7 @@ export class ChatService {
     return {
       read: () => this.#chat(chatId),
       busy: () =>
-        this.#turns.has(chatId) ||
+        this.#active(chatId) ||
         BUSY.includes(this.#chat(chatId).status) ||
         this.#decider.pending(chatId).length > 0,
       interrupt: () => this.#interrupt(chatId),
@@ -248,22 +261,67 @@ export class ChatService {
       segmentId: segment.id,
       ref: segment.providerRef,
       input: { cwd: chat.worktreePath, message, shared: this.#shared },
-      recorder: {
-        record: (event, status) => this.#record(chatId, segment.id, event, status),
-        saveRef: (ref) => {
-          this.#store.updateSegment(segment.id, { providerRef: ref });
-        },
-        finish: () => {
-          // Removed first, so a listener that sees the chat idle can send at once.
-          this.#turns.delete(chatId);
-          this.#store.updateChat(chatId, { status: "idle" });
-          this.#publish(this.#changed(chatId));
-        },
-      },
+      recorder: this.#recorder(chatId, segment.id),
     });
     // Set before anything is published, so a listener can already interrupt the turn.
     this.#turns.set(chatId, turn);
     return turn;
+  }
+
+  #move(chat: Chat, provider: Provider, message: string): ProviderMove {
+    const chatId = chat.id;
+    const outgoing = this.#adapters.get(chat.currentProvider);
+    this.#store.updateChat(chatId, { status: "moving" });
+    const move = new ProviderMove({
+      store: this.#store,
+      worktrees: this.#worktrees,
+      decider: this.#decider,
+      shared: this.#shared,
+      chat,
+      message,
+      to: provider,
+      // A missing adapter fails inside the move, like a start that is refused.
+      target: this.#adapters.get(provider),
+      summarizer: outgoing
+        ? this.#summarizerFor(outgoing)
+        : // The packet then holds a plain extract.
+          { summarize: () => Promise.reject(new Error(`no adapter for ${chat.currentProvider}`)) },
+      recorderFor: (segmentId) => this.#recorder(chatId, segmentId),
+      onTurn: (turn) => {
+        this.#turns.set(chatId, turn);
+      },
+      publish: (events) => {
+        const added = events.map((event): ChatUpdate => ({ type: "event_added", event }));
+        // The chat goes first, as on a plain send: a listener to the message may retitle it.
+        this.#publish(this.#changed(chatId), ...added);
+      },
+    });
+    this.#moves.set(chatId, move);
+    const over = () => {
+      if (this.#moves.get(chatId) === move) this.#moves.delete(chatId);
+    };
+    move.accepted.then(over, over);
+    this.#publish(this.#changed(chatId));
+    return move;
+  }
+
+  #active(chatId: string): boolean {
+    return this.#turns.has(chatId) || this.#moves.has(chatId);
+  }
+
+  #recorder(chatId: string, segmentId: string): TurnRecorder {
+    return {
+      record: (event, status) => this.#record(chatId, segmentId, event, status),
+      saveRef: (ref) => {
+        this.#store.updateSegment(segmentId, { providerRef: ref });
+      },
+      finish: () => {
+        // Removed first, so a listener that sees the chat idle can send at once.
+        this.#turns.delete(chatId);
+        this.#store.updateChat(chatId, { status: "idle" });
+        this.#publish(this.#changed(chatId));
+      },
+    };
   }
 
   #record(chatId: string, segmentId: string, turnEvent: TurnEvent, status?: ChatStatus): void {
