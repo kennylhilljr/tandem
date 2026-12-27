@@ -2,6 +2,7 @@
 import type {
   Chat,
   ChatEvent,
+  HandoffPacket,
   HostApi,
   HostMethod,
   HostToShellMessage,
@@ -15,18 +16,31 @@ import type {
 } from "@tandem/host/protocol";
 import type { Transport, TransportListeners } from "../../src/host/client";
 
+// A request the fake refuses after doing some of its work.
+class Refusal extends Error {
+  constructor(readonly error: ProtocolError) {
+    super(error.message);
+  }
+}
+
 export class FakeHost implements Transport {
   readonly projects: Project[] = [];
   readonly chats: Chat[] = [];
   readonly segments: Segment[] = [];
   readonly events: ChatEvent[] = [];
   readonly approvals: PendingApproval[] = [];
+  readonly packets: HandoffPacket[] = [];
+  // Changes what the next packets hold, as a failed summarizer would.
+  packetChanges: Record<string, unknown> = {};
   readonly calls: { method: HostMethod; params: unknown }[] = [];
   readonly keys: Record<Provider, boolean> = { claude: false, codex: false };
   readonly #listeners = new Set<TransportListeners>();
   readonly #failures = new Map<HostMethod, ProtocolError>();
   readonly #held: (() => void)[] = [];
   #holding = false;
+  #moveGate: Promise<void> | undefined;
+  #openGate: (() => void) | undefined;
+  #moveFails = false;
   #count = 0;
 
   listen(listeners: TransportListeners): () => void {
@@ -41,15 +55,17 @@ export class FakeHost implements Transport {
     this.calls.push({ method, params });
     // The answer is worked out now and may be delivered later, as with a real snapshot.
     const error = this.#failures.get(method) ?? this.#refusal(request);
-    const answer: HostToShellMessage = error
-      ? { kind: "response", id, error }
-      : {
-          kind: "response",
-          id,
-          result: structuredClone(
-            await (this.#api[method] as (params: unknown) => Promise<unknown>)(params),
-          ),
-        };
+    let answer: HostToShellMessage;
+    if (error) answer = { kind: "response", id, error };
+    else {
+      try {
+        const call = this.#api[method] as (params: unknown) => Promise<unknown>;
+        answer = { kind: "response", id, result: structuredClone(await call(params)) };
+      } catch (thrown) {
+        if (!(thrown instanceof Refusal)) throw thrown;
+        answer = { kind: "response", id, error: thrown.error };
+      }
+    }
     const deliver = () => this.deliver(answer);
     if (this.#holding) this.#held.push(deliver);
     else queueMicrotask(deliver);
@@ -62,6 +78,70 @@ export class FakeHost implements Transport {
     const busy = chat.status === "running" || chat.status === "awaiting_approval";
     if (!busy || request.params.provider === chat.currentProvider) return undefined;
     return { code: "failed", reason: "choice_required", message: "choose when to move" };
+  }
+
+  // Leaves the next move under way until `finishMove`.
+  holdMove(): void {
+    this.#moveGate = new Promise((resolve) => {
+      this.#openGate = resolve;
+    });
+  }
+
+  finishMove({ fail = false } = {}): void {
+    this.#moveFails = fail;
+    this.#openGate?.();
+    this.#moveGate = undefined;
+  }
+
+  // Carries out a staged move as the host does: nothing of it is written unless it succeeds.
+  async #move(chat: Chat, to: Provider, text: string): Promise<void> {
+    this.change(chat.id, { status: "moving" });
+    await this.#moveGate;
+    if (this.#moveFails) {
+      this.#moveFails = false;
+      this.emit(chat.id, "error", { message: "could not move: the provider is away" });
+      this.change(chat.id, { status: "idle" });
+      throw new Refusal({
+        code: "failed",
+        reason: "provider_failed",
+        message: "the provider could not start",
+      });
+    }
+    const segments = this.segments.filter((segment) => segment.chatId === chat.id);
+    const from = segments.at(-1);
+    const kind = segments.some(({ provider }) => provider === to) ? "catch_up" : "handoff";
+    const lastSeq = this.events.filter((event) => event.chatId === chat.id).length;
+    const segment = this.addSegment(chat.id, to);
+    this.change(chat.id, { currentProvider: to, stagedProvider: null, status: "running" });
+    if (from) {
+      const packetId = `packet-${this.packets.length + 1}`;
+      this.packets.push({
+        id: packetId,
+        chatId: chat.id,
+        fromSegmentId: from.id,
+        toSegmentId: segment.id,
+        kind,
+        time: this.events.length + 1,
+        packet: {
+          kind,
+          summary: "We chose to keep the old parser.",
+          summaryMade: { method: "summarizer", parts: 1 },
+          recentTurns: [{ firstSeq: 1, lastSeq, text: "User: hello\n\nAgent: hi", cut: false }],
+          gitState: {
+            branch: "tandem/fake",
+            head: "abc1234",
+            status: " M src/parser.ts",
+            diffStat: "1 file changed",
+          },
+          ctxdRefs: [],
+          firstSeq: 1,
+          lastSeq,
+          ...this.packetChanges,
+        },
+      });
+      this.emit(chat.id, "provider_moved", { from: from.provider, to, packetId, movedBy: "user" });
+    }
+    this.emit(chat.id, "user_message", { text });
   }
 
   // Keeps responses back until `release`.
@@ -189,6 +269,11 @@ export class FakeHost implements Transport {
       return this.addChat(provider, projectId);
     },
     "chats.send": async ({ chatId, text }) => {
+      const chat = this.#chat(chatId);
+      if (chat.stagedProvider !== null) {
+        await this.#move(chat, chat.stagedProvider, text);
+        return null;
+      }
       this.emit(chatId, "user_message", { text });
       return null;
     },
@@ -208,7 +293,10 @@ export class FakeHost implements Transport {
     "approvals.pending": async ({ chatId }) =>
       this.approvals.filter((approval) => approval.chatId === chatId),
     "approvals.answer": async () => null,
-    "packets.get": async () => null,
+    "packets.get": async ({ chatId, toSegmentId }) =>
+      this.packets.find(
+        (packet) => packet.chatId === chatId && packet.toSegmentId === toSegmentId,
+      ) ?? null,
     "keys.status": async () => this.keys,
     "keys.set": async ({ provider }) => {
       this.keys[provider] = true;

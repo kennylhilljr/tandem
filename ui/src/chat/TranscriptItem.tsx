@@ -1,9 +1,13 @@
 // One entry of the transcript. All text from agents and tools is rendered as text, never as HTML.
+import type { HostClient } from "../host/client";
 import type { DisplayItem } from "../transcript/build-transcript";
 import { ApprovalPrompt, type Decision } from "./ApprovalPrompt";
 import { PROVIDER_NAMES } from "./ChatView";
+import { MoveDivider } from "./MoveDivider";
 
 type Props = {
+  client: HostClient;
+  chatId: string;
   item: DisplayItem;
   // Whether a turn is under way. Without one, nothing is shown as still going.
   live: boolean;
@@ -14,7 +18,7 @@ type Props = {
 const TOOL_STATUS = { running: "running", ok: "done", failed: "failed", stopped: "stopped" };
 const CHANGES = { added: "Added", modified: "Modified", deleted: "Deleted" };
 
-export function TranscriptItem({ item, live, approvalId, onAnswer }: Props) {
+export function TranscriptItem({ client, chatId, item, live, approvalId, onAnswer }: Props) {
   switch (item.kind) {
     case "user_message":
       return (
@@ -73,9 +77,13 @@ export function TranscriptItem({ item, live, approvalId, onAnswer }: Props) {
       );
     case "divider":
       return (
-        <p className="quiet divider">
-          Moved from {PROVIDER_NAMES[item.from]} to {PROVIDER_NAMES[item.to]}
-        </p>
+        <MoveDivider
+          client={client}
+          chatId={chatId}
+          toSegmentId={item.segmentId}
+          to={item.to}
+          time={item.time}
+        />
       );
     case "unknown":
       return <p className="quiet">Unsupported entry: {item.type}</p>;
